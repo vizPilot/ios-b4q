@@ -353,19 +353,22 @@ Done in this pass (2026-12-08):
 - Fixed `shim/build.sh` to resolve payload/DTB paths against the caller's
   directory (the script `cd`s into `shim/`), and `mkadt.py` to reject a missing
   output path instead of writing a file named `--highmem`.
+- Pushed the tree: `origin/main` is commit `d2f0103`. The push triggered
+  workflow run `48178343737`, which GitHub reports as **cancelled** 2 seconds
+  after it started (no build steps ran). No kernel build has completed yet.
 
 Next, in order:
 
-1. Commit the tree; install `gh` / set a token and run the kernel CI.
-2. Fix compile errors from the first CI run (0082 is the only new C code).
-3. On hardware, run the shim-only diagnostic image; record the framebuffer
+1. Re-run the kernel CI (needs `gh`, a token, or the Actions web UI) and fix
+   compile errors from the first real build (0082 is the only new C code).
+2. On hardware, run the shim-only diagnostic image; record the framebuffer
    output and probe results in this file.
-4. If the shim boots: build/load the payload, then the iOS root; capture the
+3. If the shim boots: build/load the payload, then the iOS root; capture the
    persistent log.
-5. Port the b4q SPMI/PON keys (PMK8350 `0x1300`) and the MAX77705 charger.
-6. Port Zinitix ZTW522: RPMh L7 vote, QUPv3 SE1 GENI config, zinitix protocol
+4. Port the b4q SPMI/PON keys (PMK8350 `0x1300`) and the MAX77705 charger.
+5. Port Zinitix ZTW522: RPMh L7 vote, QUPv3 SE1 GENI config, zinitix protocol
    from `research/b4q/hw/zinitix.c`, then `sweet_hid_touch`.
-7. Add hall/fold and thermal; then revisit USB networking on b4q.
+6. Add hall/fold and thermal; then revisit USB networking on b4q.
 
 ## 12. Provenance and credits
 
