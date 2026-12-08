@@ -79,7 +79,7 @@ The full table with provenance is in
 | Splash FB | `0xb8000000`, size `0x2b00000` | overlay `fragment@31` |
 | Panel | 1080×2640 (`0x438`×`0xa50`), stride 4320 | panel timings |
 | PMIC / PON | PMK8350 SID 0 `pon_hlos@1300`; pwrkey code `0x74`, resin `0x72` | overlay |
-| Volume-up | TLMM GPIO 6, active low | overlay `gpio_keys` |
+| Volume-up | PM8350 PMIC GPIO 6 (SPMI SID 1), active low | overlay `gpio_keys`, `pm8350 pinctrl@8800` |
 | Touch | Zinitix ZTW522, SE1 `i2c@984000`, addr `0x20`, IRQ GPIO 11, AVDD PM8350C L7 | overlay `fragment@70` |
 | Charger | MAX77705, SE15 `i2c@880000`, addr `0x66`, IRQ PM8350C GPIO 5 | overlay `fragment@71` |
 | Hall / fold | TLMM GPIO 0xa9, active low | overlay `hall_ic` |
@@ -134,7 +134,7 @@ device-specific patches:
 | 0046, 0061 | iPhone X logical display 1125×2436 on a 1080×2640 panel |
 | 0058, 0060, 0071 | HID/touch geometry and edge behaviour (see §5) |
 | 0065, 0078 | SMP topology: 8 cores, core 7 = X2 |
-| 0082 | b4q board gate, volume-up TLMM GPIO 6, skip sweet touch init |
+| 0082 | b4q board gate, disable sweet keys/touch MMIO, log the missing SPMI/Zinitix drivers |
 
 Patches 0060/0062/0063 still contain the **sweet** SPMI/PM6150 and Goodix
 drivers. They remain compiled, but 0082 selects b4q branches so their MMIO
@@ -156,24 +156,34 @@ Patch 0010/0012 also keep the early framebuffer console on the real panel
 
 ### Implemented (unvalidated)
 
-Patch 0082 adds a **read-only polled volume-up** driver:
+Patch 0082 only adds the b4q board gate (`SWEET_BOARD_B4Q`) and disables the
+sweet input paths:
 
-- TLMM base `0xf000000`; SM8450/SM8475 per-pin IO register is
-  `0x4 + 0x1000·n`, bit 0 = input level (from the mainline
-  `pinctrl-sm8450.c` layout).
-- Pin 6 is active low (`gpio_keys/vol_up`). Poll every 20 ms; require two equal
-  samples (≈20 ms debounce) before sending `sweet_hid_key(1, down)`.
-- No writes to TLMM or the PMIC. The first sample is logged, so a wrong pin mux
-  shows up as a stuck level.
-- `sweetkeys=0` disables it, like on `sweet`.
+- `sweet_keys_init()` logs the real b4q key topology and returns without
+  touching any register. `sweetkeys=0` is still accepted.
+- `sweet_ufs.c` skips `sweet_touch_init()` and logs
+  `SWEET TOUCH: b4q Zinitix ZTW522 driver not ported; skipped`.
+
+There is **no working button or touch input yet**.
+
+The first draft of 0082 polled TLMM GPIO 6 for volume-up. That was wrong: in
+the stock overlay `gpio_keys/vol_up` is
+`gpios = <0x30 0x06 0x01>` with phandle `0x30` =
+`/fragment@1/__overlay__/qcom,pm8350@1/pinctrl@8800`
+(`compatible = "qcom,pm8350-gpio"`, SPMI SID 1), not a TLMM pin. The branch was
+removed rather than read an unrelated pad.
 
 ### Not implemented
 
+**Volume-up** is PM8350 PMIC GPIO 6 on SPMI SID 1, active low with a pull-up.
+Reading it requires an SPMI register read of the PMIC GPIO status.
+
 **Power key and volume-down** are PMK8350 PON interrupts on SPMI
-(`pwrkey` / `resin`, SID 0, `0x1300`). The b4q SPMI arbiter layout
-(`0xc42d000` core, `0xc400000`, `0xc500000`, `0xc440000`, `0xc4c0000`) differs
-from the PM6150 layout the existing `sweet_keys.c` branch drives, so that branch
-must not run. A b4q SPMI/PON driver is the next input task.
+(`pwrkey` / `resin`, SID 0, `0x1300`). The b4q arbiter reg names are
+`cnfg 0xc42d000`, `core 0xc400000`, `chnls 0xc500000`, `obsrvr 0xc440000`,
+`intr 0xc4c0000`; that is not the PM6150 layout the existing `sweet_keys.c`
+branch drives, so that branch must not run. A b4q SPMI/PON driver is the next
+input task.
 
 **Touch (Zinitix ZTW522)** on QUPv3 SE1 `i2c@984000`, address `0x20`, IRQ
 TLMM GPIO 11, AVDD PM8350C L7. The real Linux `zinitix.c` gives the protocol:
@@ -309,8 +319,8 @@ or the persistent log ring once UFS works.
   confirm the footer/offset choices.
 - **AVB/vbmeta**: unlocking is required. Flashing `boot` may still trip
   verified boot on some firmware; be ready to restore the stock images.
-- **Touch/power**: no touch and no power/volume-down keys until the RPMh,
-  GENI SE1 and PMK8350 PON work is done. Volume-up is the only key.
+- **Input**: no buttons and no touch until the b4q SPMI/PMIC GPIO and PON
+  drivers, the RPMh L7 vote and the QUPv3 SE1 GENI configuration exist.
 - **Battery**: default `SweetBattery` fallback is static; `sweetbattery=1`
   would drive the sweet PM6150 path and must not be used on b4q.
 - **USB**: patches 0072–0081 are retained. The b4q USB3 DWC is at `0xa600000`
@@ -346,8 +356,8 @@ Done in this pass (2026-12-08):
   all 82 patches against `xnu-8796.141.3`.
 - Rewrote `README.md`, `AGENTS.md`, `docs/b4q-hardware.md`, `xnu/README.md`,
   `docs/QEMU_TESTING.md` and this file for b4q.
-- Added patch 0082 (b4q board gate + volume-up poll + skipped sweet touch init),
-  `tools/mkodin-tar.sh`, and the Samsung `SEANDROIDENFORCE` footer.
+- Added patch 0082 (b4q board gate, disabled sweet keys/touch, skipped sweet
+  touch init), `tools/mkodin-tar.sh`, and the Samsung `SEANDROIDENFORCE` footer.
 - Rebuilt the shim, boot image and Odin tar; ran `validate-repo.py` under WSL.
 - Syntax-checked the 0082 b4q key block with a standalone aarch64 harness.
 - Fixed `shim/build.sh` to resolve payload/DTB paths against the caller's

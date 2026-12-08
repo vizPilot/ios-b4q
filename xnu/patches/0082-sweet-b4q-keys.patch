@@ -1,8 +1,8 @@
 diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
-index a148608..528ad88 100644
+index a148608..5785f79 100644
 --- a/bsd/dev/sweet_keys.c
 +++ b/bsd/dev/sweet_keys.c
-@@ -12,11 +12,111 @@
+@@ -12,11 +12,47 @@
  #include <kern/sched_prim.h>
  #include <machine/machine_routines.h>
  #include <pexpert/pexpert.h>
@@ -14,107 +14,43 @@ index a148608..528ad88 100644
  
 +#if SWEET_BOARD_B4Q
 +/*
-+ * b4q keys. Power (KEY_POWER) and volume-down (resin) sit behind the PMK8350
-+ * PON block on SPMI, which this port does not drive yet. Volume-up is a plain
-+ * TLMM GPIO (6, active low, gpio_keys/vol_up in the stock overlay), so it can
-+ * be polled without touching the PMIC.
++ * b4q keys do not hang off a GPIO this file can read directly:
 + *
-+ * The pin is READ ONLY. The bootloader normally leaves it configured as a
-+ * GPIO input for its own boot-mode handling; reconfiguring TLMM from a polled
-+ * thread would race the firmware and is not needed to read the level. The
-+ * first sample is logged so a wrong mux shows up as a stuck level.
++ *   - power and volume-down are PMK8350 PON pwrkey/resin interrupts
++ *     (SPMI SID 0, PON block at 0x1300);
++ *   - volume-up is PM8350 PMIC GPIO 6 (SPMI SID 1, pinctrl@8800, active low),
++ *     not a TLMM pin;
++ *   - touch is the Zinitix ZTW522 on QUPv3 SE1.
++ *
++ * The SPMI arbiter on SM8475 uses cnfg 0xc42d000, core 0xc400000, channels
++ * 0xc500000 and observer 0xc440000, which is not the PM6150 layout the sweet
++ * branch below drives. Until a b4q SPMI/PON driver exists, do not touch any
++ * PMIC register: log the gap and leave the sweet MMIO accesses disabled.
 + */
-+#define KEYS_TLMM_PA       0x0f000000u
-+#define KEYS_TLMM_GPIO_IO(n) (0x0004u + 0x1000u * (n))
-+#define KEYS_B4Q_GPIO      6u
-+
-+static vm_offset_t keys_tlmm;
-+static bool keys_started;
-+static int keys_sleep_chan;
-+
-+static uint32_t
-+keys_rd(vm_offset_t base, uint32_t off)
-+{
-+	uint32_t v = *(volatile uint32_t *)(base + off);
-+	__asm__ volatile("dmb oshld" ::: "memory");
-+	return v;
-+}
-+
-+static void
-+keys_wait(void)
-+{
-+	uint64_t deadline;
-+	clock_interval_to_deadline(20, NSEC_PER_MSEC, &deadline);
-+	(void)assert_wait_deadline(&keys_sleep_chan, THREAD_UNINT, deadline);
-+	thread_block(THREAD_CONTINUE_NULL);
-+}
-+
-+static void
-+keys_thread(void *arg, wait_result_t result)
-+{
-+	int raw_last = -1;
-+	bool down = false;
-+	(void)arg;
-+	(void)result;
-+	for (;;) {
-+		/*
-+		 * SM8450/SM8475 TLMM per-pin IO register: bit 0 is the input
-+		 * level, bit 1 the output value (see pinctrl-sm8450.c).
-+		 */
-+		uint32_t io = keys_rd(keys_tlmm, KEYS_TLMM_GPIO_IO(KEYS_B4Q_GPIO));
-+		int raw = (int)(io & 1u); /* 1 = released (pin is active low) */
-+		if (raw_last < 0) {
-+			raw_last = raw;
-+			down = raw == 0;
-+			printf("SWEET KEYS: b4q volume-up TLMM gpio%u %s (IO=%#x)\n",
-+			    KEYS_B4Q_GPIO, down ? "down" : "up", io);
-+		} else if (raw != raw_last) {
-+			/* First edge: require one more sample (20 ms) to debounce. */
-+			raw_last = raw;
-+		} else if ((raw == 0) != down) {
-+			down = raw == 0;
-+			printf("SWEET KEYS: b4q volume-up %s (IO=%#x)\n",
-+			    down ? "down" : "up", io);
-+			sweet_hid_key(1, down);
-+		}
-+		keys_wait();
-+	}
-+}
-+
 +void
 +sweet_keys_init(void)
 +{
++	static bool logged;
 +	int enabled = 1;
-+	thread_t thread;
-+	if (keys_started) {
++
++	if (logged) {
 +		return;
 +	}
-+	keys_started = true;
++	logged = true;
 +	(void)PE_parse_boot_argn("sweetkeys", &enabled, sizeof(enabled));
 +	if (!enabled) {
 +		printf("SWEET KEYS: disabled (sweetkeys=0)\n");
 +		return;
 +	}
-+	keys_tlmm = ml_io_map(KEYS_TLMM_PA, 0x8000);
-+	if (!keys_tlmm) {
-+		printf("SWEET KEYS: TLMM mapping failed\n");
-+		return;
-+	}
-+	printf("SWEET KEYS: b4q volume-up on TLMM gpio%u (read-only); PON keys need SPMI\n",
-+	    KEYS_B4Q_GPIO);
-+	kern_return_t kr = kernel_thread_start(keys_thread, NULL, &thread);
-+	if (kr == KERN_SUCCESS) {
-+		thread_deallocate(thread);
-+	} else {
-+		printf("SWEET KEYS: kernel_thread_start failed %d\n", kr);
-+	}
++	printf("SWEET KEYS: b4q keys are on SPMI (PMK8350 PON SID 0, PM8350 gpio6 SID 1); "
++	    "not ported, no key input\n");
 +}
 +#else /* !SWEET_BOARD_B4Q */
 +
  #define KEYS_CORE_PA     0x0c440000u
  #define KEYS_OBS_PA      0x0e600000u
  #define KEYS_CNFG_PA     0x0c40a000u
-@@ -179,4 +279,5 @@ sweet_keys_init(void)
+@@ -179,4 +215,5 @@ sweet_keys_init(void)
  		printf("SWEET KEYS: kernel_thread_start failed %d\n", kr);
  	}
  }

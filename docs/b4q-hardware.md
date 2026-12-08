@@ -106,8 +106,8 @@ From overlay fragment 70 (`qupv3_se1_i2c`):
 | Firmware | `tsp_zinitix/ztw522_b4.bin` (Samsung firmware partition) |
 
 `sweet` used a Goodix GT9896 on SE7 (`0x994000`) with PM6150L L11C. That driver
-does not apply to b4q. Patch 0082 skips it on b4q and polls volume-up instead;
-the remaining input work is in `NOTES.md`.
+does not apply to b4q. Patch 0082 skips it on b4q and logs that the Zinitix
+driver is not ported; the remaining input work is in `NOTES.md`.
 
 The Zinitix protocol (from the real `zinitix.c`) is 16-bit little-endian
 registers with a write-then-read I²C transfer. A report is read from register
@@ -124,7 +124,7 @@ resolution/mode, write `0x00f0` = 1, then clear the interrupt with command
 | PMIC arbiter | `qcom,spmi@c42d000`, regs `0xc42d000`+0x4000, `0xc400000`+0x3000, `0xc500000`+0x400000, `0xc440000`+0x80000, `0xc4c0000`+0x10000 |
 | PON / power key | PMK8350 `pon_hlos@1300` (`qcom,pm8998-pon`), SPMI SID 0; `qcom,pmk8350-pwrkey`, `linux,code = 0x74` |
 | Volume down / resin | PMK8350 `resin` (`qcom,pmk8350-resin_flex`), `linux,code = 0x72` |
-| Volume up | TLMM GPIO 6, active low (`gpio_keys/vol_up`); patch 0082 polls it |
+| Volume up | PM8350 PMIC GPIO 6 (`pinctrl@8800`, SPMI SID 1), active low (`gpio_keys/vol_up`). Not a TLMM pin; patch 0082 does not poll it |
 | Charger / fuel gauge | MAX77705 at I²C `0x66` (SE15, `soc/i2c@880000`), IRQ PM8350C GPIO 5 (`0x0e` phandle) |
 | Vibrator | MAX77705 vibrator |
 | Hall / fold | `hall_ic/flip`, TLMM GPIO 0xa9 (169), active low, 50 ms debounce |

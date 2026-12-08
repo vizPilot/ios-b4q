@@ -30,7 +30,7 @@ board-specific parts, which is the porting model `ios-sweet` itself documents.
 | CPU | 8 cores enumerated (1× X2, 3× A710, 4× A510), PSCI `CPU_ON`, MPIDR Aff1 = core |
 | Display | Present an iPhone X panel (1125×2436); crop to 1080 wide and letterbox into the 1080×2640 panel |
 | Storage | UFS host `0x1d84000`; the iOS root still lives in `userdata` |
-| Input | Volume-up via TLMM GPIO 6 (patch 0082, read-only poll). Touch (Zinitix ZTW522) and the PMK8350 power/volume-down keys are **not ported yet** |
+| Input | **No b4q driver yet.** Volume-up is PM8350 GPIO 6 (SPMI SID 1), power/volume-down are PMK8350 PON (SID 0), touch is Zinitix ZTW522. Patch 0082 disables the sweet input MMIO and logs the gap |
 
 ## What is different from `sweet`
 
@@ -214,7 +214,7 @@ not board-neutral are:
 | 0046, 0058, 0060, 0061, 0071 | Display/HID/touch geometry: 1080×2640 panel, iPhone X logical size |
 | 0065, 0078 | SMP topology: 8 cores, core 7 = X2 |
 | 0069, 0072–0077, 0079–0081 | UFS/USB/display fixes retained from `sweet` |
-| 0082 | b4q board gate: `SWEET_BOARD_B4Q`; volume-up poll on TLMM GPIO 6; skip the sweet Goodix/PM6150 touch init |
+| 0082 | b4q board gate: `SWEET_BOARD_B4Q`; disable the sweet Goodix/PM6150 input paths and log that the SPMI keys and Zinitix touch are not ported |
 
 Patches 0060/0062/0063 still contain the **sweet** Goodix/PM6150 input and
 power drivers. They remain compiled for reference, but patch 0082 selects the
