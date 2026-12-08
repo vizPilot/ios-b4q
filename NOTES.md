@@ -1,0 +1,377 @@
+# iOS 16 on the Galaxy Z Flip 4 (b4q, SM8475) — working notes
+
+**Status: 2026-12-08 — bring-up tree, not a booting phone.**
+
+This file replaces the `ios-sweet` handoff notes. The upstream project's own
+engineering log (Redmi Note 10 Pro) remains in
+[`dipa-studio/ios-sweet`](https://github.com/dipa-studio/ios-sweet); it is
+useful for the generic parts but its board constants do not apply here.
+
+## 0. Read this first
+
+What **has** been verified in this workspace:
+
+- All **82** XNU patches apply in order to a clean `xnu-8796.141.3` checkout
+  (macOS 13.5 / iOS 16-generation drop), after the libpthread, BearSSL and HFS
+  staging scripts. `git apply --check` is clean; no rejected hunks. Patch 0082
+  was also checked by compiling its new b4q block standalone with
+  `aarch64-linux-gnu-gcc -Wall -Wextra -fsyntax-only` (a stub harness; not a
+  kernel build).
+- The boot shim cross-builds for b4q (`shim/out/Image`, 180,224 bytes,
+  `shim/out/shim-boot.img`, 602,128 bytes, ending in `SEANDROIDENFORCE`). The
+  host framebuffer-console test builds.
+- `tools/mkodin-tar.sh` produces `shim/out/b4q-boot.tar` (604,160 bytes) with a
+  single `boot.img` entry and an `.md5` file.
+- `tools/mkadt.py --highmem` emits the expected b4q ADT:
+  `D22AP|iPhone10,3|samsung,b4q|qcom,sm8475|AppleARM`, DRAM base
+  `0x100000000`, size `0xfff00000`.
+- `tools/extract-dtb.py` extracts the base FDT (410,493 bytes) from the stock
+  Samsung `dtb.img`.
+- The repository validators pass under WSL (`tools/validate-repo.py`: 82
+  patches, 16 Python tools, 8 shell scripts). `tools/check-exports.py` cannot
+  run without a linked kernel + all-symbols dump, which requires the macOS CI
+  build.
+
+What has **not** been verified:
+
+- The XNU kernel has **not been compiled** in this workspace (no macOS build
+  host; CI has not been run because `gh` is not installed and no token is
+  available).
+- Nothing has run on a physical b4q.
+- Touch, the PMK8350 power/resin keys, charger/fuel gauge and hall/fold are not
+  ported.
+- The Samsung `SEANDROIDENFORCE` footer and the exact `boot` partition format
+  are added from public Samsung custom-kernel practice, not from a stock b4q
+  boot image.
+
+Treat every board constant as **derived from the device trees**, not as
+hardware-validated.
+
+## 1. Goal and porting model
+
+Run the **unmodified iOS 16.7.16 (20H392) iPhone X userland** on the Z Flip 4
+with Apple's open-source XNU 8796 underneath, using the real b4q board layer.
+This follows `ios-sweet`'s model: keep the generic XNU/userland work and replace
+only the board-specific layer.
+
+- The XNU **machine config is still called `SWEET`** and the drivers are still
+  `sweet_*.c`, to avoid renaming symbols across an 82-patch series. They are
+  board-config identifiers, not a claim about the phone.
+- The ADT still identifies as **iPhone10,3 / D22 / D22AP** because the iOS
+  userland requires the iPhone X identity. Only the platform `compatible` list
+  gains `samsung,b4q` and `qcom,sm8475`.
+- The iOS root goes into the existing `userdata` partition. No GPT changes.
+
+## 2. Hardware facts used by the port
+
+The full table with provenance is in
+[`docs/b4q-hardware.md`](docs/b4q-hardware.md). The values that matter most:
+
+| Item | b4q value | Where |
+| --- | --- | --- |
+| SoC | SM8475 (`qcom,cape`), 4× A510 + 3× A710 + 1× X2 | base FDT |
+| GICD | `0x17100000`, 64 KiB | `/soc/interrupt-controller@17100000` |
+| GICR | `0x17180000`, 2 MiB, stride `0x40000` | same node |
+| GIC ITS | `0x17140000`, 128 KiB | child node |
+| Timer | 19.2 MHz (`0x124f800`); PPI 11 (virt) → **INTID 27** | `/soc/timer` |
+| PSCI | `arm,psci-1.0`, `smc`; MPIDR Aff1 = core | `/psci` + `/cpus` |
+| UFS | host `0x1d84000`, ICE `0x1d88000`, HWKM `0x1d90000`, SPI `0x109` | `/soc/ufshc@1d84000` |
+| Splash FB | `0xb8000000`, size `0x2b00000` | overlay `fragment@31` |
+| Panel | 1080×2640 (`0x438`×`0xa50`), stride 4320 | panel timings |
+| PMIC / PON | PMK8350 SID 0 `pon_hlos@1300`; pwrkey code `0x74`, resin `0x72` | overlay |
+| Volume-up | TLMM GPIO 6, active low | overlay `gpio_keys` |
+| Touch | Zinitix ZTW522, SE1 `i2c@984000`, addr `0x20`, IRQ GPIO 11, AVDD PM8350C L7 | overlay `fragment@70` |
+| Charger | MAX77705, SE15 `i2c@880000`, addr `0x66`, IRQ PM8350C GPIO 5 | overlay `fragment@71` |
+| Hall / fold | TLMM GPIO 0xa9, active low | overlay `hall_ic` |
+
+The base `/memory` node is empty; ABL fills it. The port manages only
+`0x100000000` + 4 GiB (`dram-size 0xfff00000`, last 1 MiB reserved for the panic
+log). That avoids every low-bank Qualcomm carve-out (hyp, TZ, ADSP/CDSP, modem,
+splash, SMEM); the other half of the 8 GiB is unused for now.
+
+## 3. Board layer changes
+
+### 3.1 Shim (`shim/`)
+
+- `console.h` / `mmu.h`: framebuffer `0xb8000000`, panel 1080×2640.
+- `shim.c`: GICD `0x17100000`, GICR `0x17180000`, per-PE stride `0x40000`,
+  virtual timer INTID 27, physical timer 30, PSCI, no `pshold`. Reset writes
+  `0x77665500` to the b4q IMEM restart reason (`0x146aa65c`) and then calls
+  PSCI `SYSTEM_RESET`.
+- `start.S`, `loader.c`, `ufs.c`, `fdt.c`: b4q naming/comments; the loader reads
+  the live DTB that ABL passes and the payload from the ramdisk.
+- `build.sh`: default DTB `../dtb/b4q-main.dtb`, boot header v2, 4096-byte
+  pages, and a Samsung `SEANDROIDENFORCE` footer.
+- `tools/extract-dtb.py`: splits Samsung's concatenated `dtb.img`; the shim
+  wants blob 0 (the base SoC tree). Overlays are already applied by ABL in the
+  live tree.
+
+### 3.2 ADT (`tools/mkadt.py`)
+
+- `samsung,b4q` + `qcom,sm8475` added to the platform compatible list; CPU
+  compatible `qcom,kryo`; target name `b4q`, product `Galaxy Z Flip 4`.
+- 8 CPU nodes, MPIDR `core << 8`.
+- `--highmem --dump` output:
+  `compatible = 'D22AP|iPhone10,3|samsung,b4q|qcom,sm8475|AppleARM'`,
+  `dram-base = 0x100000000`, `dram-size = 0xfff00000`.
+- Without `research/ipsw-x/d22ap.adt` the `/product` node is omitted (warning).
+  Extract it from the iPhone X IPSW before a real userland boot; otherwise
+  MobileGestalt sees an incomplete device.
+
+### 3.3 XNU patches
+
+The series is upstream `ios-sweet`'s with board constants changed. The
+device-specific patches:
+
+| # | Change |
+| --- | --- |
+| 0004 | GICR stride `0x40000`, VTIMER INTID 27, 8 CPUs, 64-byte lines, b4q comments |
+| 0010, 0012 | Early framebuffer `0xb8000000`, panel height 2640, console band |
+| 0016 | ADT `IONameMatch` `samsung,b4q`; target/product names |
+| 0017 | Virtual timer INTID |
+| 0018 | Boot CPU driver matches `samsung,b4q` + `qcom,kryo` |
+| 0038 | AppleKeyStore platform matching `qcom,kryo` |
+| 0046, 0061 | iPhone X logical display 1125×2436 on a 1080×2640 panel |
+| 0058, 0060, 0071 | HID/touch geometry and edge behaviour (see §5) |
+| 0065, 0078 | SMP topology: 8 cores, core 7 = X2 |
+| 0082 | b4q board gate, volume-up TLMM GPIO 6, skip sweet touch init |
+
+Patches 0060/0062/0063 still contain the **sweet** SPMI/PM6150 and Goodix
+drivers. They remain compiled, but 0082 selects b4q branches so their MMIO
+addresses are never touched at run time.
+
+## 4. Display geometry
+
+iOS is told it has an iPhone X panel, **1125×2436**. The real inner panel is
+**1080×2640**. The present path:
+
+- crops the 1125-wide logical image to the middle 1080 pixels;
+- centres the 2436 rows in 2640, leaving **102 black rows** top and bottom;
+- `sweetfb_native=1` presents the real 1080×2640 size instead (console/debug).
+
+Patch 0010/0012 also keep the early framebuffer console on the real panel
+(height 2640) after TTBR0 is replaced.
+
+## 5. Input, power and touch status
+
+### Implemented (unvalidated)
+
+Patch 0082 adds a **read-only polled volume-up** driver:
+
+- TLMM base `0xf000000`; SM8450/SM8475 per-pin IO register is
+  `0x4 + 0x1000·n`, bit 0 = input level (from the mainline
+  `pinctrl-sm8450.c` layout).
+- Pin 6 is active low (`gpio_keys/vol_up`). Poll every 20 ms; require two equal
+  samples (≈20 ms debounce) before sending `sweet_hid_key(1, down)`.
+- No writes to TLMM or the PMIC. The first sample is logged, so a wrong pin mux
+  shows up as a stuck level.
+- `sweetkeys=0` disables it, like on `sweet`.
+
+### Not implemented
+
+**Power key and volume-down** are PMK8350 PON interrupts on SPMI
+(`pwrkey` / `resin`, SID 0, `0x1300`). The b4q SPMI arbiter layout
+(`0xc42d000` core, `0xc400000`, `0xc500000`, `0xc440000`, `0xc4c0000`) differs
+from the PM6150 layout the existing `sweet_keys.c` branch drives, so that branch
+must not run. A b4q SPMI/PON driver is the next input task.
+
+**Touch (Zinitix ZTW522)** on QUPv3 SE1 `i2c@984000`, address `0x20`, IRQ
+TLMM GPIO 11, AVDD PM8350C L7. The real Linux `zinitix.c` gives the protocol:
+
+- 16-bit little-endian register addresses; a read is a write of the register
+  followed by a separate receive (this controller does not do a repeated start
+  in one `i2c_transfer`).
+- Report at register `0x0080`: `status` u16, `finger_mask` u8, `timestamp` u8,
+  then five 8-byte points (`x` u16, `y` u16, `width` u8, `sub_status` u8,
+  minor width, angle). `sub_status` bit 0 = contact exists, bits 1–3 = down /
+  move / up.
+- Init: SW reset (`0x0000`), `0x00f0` = 0, set X/Y resolution (`0x00c0/0x00c1`),
+  finger count (`0x0015`), touch mode (`0x0010` / `0x0019`), `0x00f0` = 1, then
+  clear the interrupt with command `0x0003` after every report.
+
+Two blockers remain before a driver is useful:
+
+1. **Regulator**: L7 must be voted on through the b4q RPMh/RSC
+   (`rsc@17a00000`), whose resource layout differs from `sweet_rpmh.c`'s
+   PM6150L L11C. Without it the IC is likely unpowered (same failure mode as
+   the first `sweet` touch attempt).
+2. **GENI clocking**: the existing driver programs `sweet`'s GCC RCG/vote
+   offsets. b4q's QUPv3 SE1 RCG and wrapper voters are different; the shim
+   leaves the SE as ABL configured it. The driver must query/program the right
+   GCC block (or rely on a verified ABL handoff) before probing.
+
+Because of that, patch 0082 deliberately **does not call** `sweet_touch_init`
+on b4q and logs `SWEET TOUCH: b4q Zinitix ZTW522 driver not ported; skipped`.
+The kernel still boots (touch simply does not work).
+
+**Charger/fuel gauge**: MAX77705 at SE15 `0x66` with IRQ on PM8350C GPIO 5.
+`SweetBattery.cpp` only touches SPMI when `sweetbattery=1`; the default is the
+static fallback. A real b4q fuel gauge needs the MAX77705 register map and the
+b4q SPMI/PMIC GPIO path.
+
+**Hall/fold**: TLMM GPIO 0xa9, active low, 50 ms debounce. Not wired to iOS.
+
+## 6. Build
+
+Prerequisites: Linux or WSL with `aarch64-linux-gnu-gcc`, `mkbootimg`, `dtc`,
+`cpio`, Python 3; a macOS CI runner for XNU.
+
+### 6.1 Kernel (CI)
+
+```sh
+gh workflow run xnu.yml -R vizPilot/ios-b4q
+gh run download RUN_ID -R vizPilot/ios-b4q -n xnu-kernel -D xnu/out
+```
+
+The workflow builds `xnu-8796.141.3` with `MACHINE_CONFIG=SWEET` and
+`MACOS_VERSION=13.5`. The kernel is still named `kernel.development.sweet`.
+
+This workspace has **not** run that workflow: `gh` is not installed and no
+GitHub token is configured. If CI is unavailable, the patch series still
+validates with `git apply`, but the kernel is unbuilt.
+
+### 6.2 DTB, ADT, payload, boot image
+
+```sh
+# Base SoC tree from the stock dump (local artifact; dtb/ is ignored)
+python3 tools/extract-dtb.py research/b4q/dtb.img dtb/b4q-main.dtb
+
+# ADT (add research/ipsw-x/d22ap.adt first for the /product node)
+python3 tools/mkadt.py shim/out/b4q.adt --highmem
+
+# Payload: kernel + ADT + boot-args
+python3 tools/mkpayload.py xnu/out/kernel.development.sweet shim/out/b4q.adt \
+    shim/out/payload.bin \
+    --cmdline 'debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 sweetfb_noconsole=1 sweetfb_hz=30'
+
+# Boot image v2 (+ b4q DTB, 4096-byte pages)
+DTB=dtb/b4q-main.dtb shim/build.sh shim/out/payload.bin
+
+# Odin AP tar
+tools/mkodin-tar.sh shim/out/shim-boot.img shim/out/b4q-boot.tar
+```
+
+Build the shim **without** a payload argument for the first hardware test: it
+prints the GIC/PSCI/UFS probes and resets, which is the safest way to confirm
+the framebuffer and basic boot path.
+
+## 7. Flashing (destructive — confirm first)
+
+Samsung's bootloader does not support `fastboot boot`. The shim goes to the
+`boot` partition and the iOS root to `userdata`. Keep `boot`, `dtbo`, `vbmeta`,
+`persist`, `modemst*`, `fsg` and `fsc` backed up.
+
+```sh
+# 1. iOS root -> userdata (from a recovery with adb root; several GB)
+adb shell dd if=/dev/zero of=/dev/block/bootdevice/by-name/userdata bs=1M count=1
+adb push ios16-root.simg /tmp/ios16-root.simg
+adb shell dd if=/tmp/ios16-root.simg of=/dev/block/bootdevice/by-name/userdata bs=4M
+
+# 2. shim -> boot
+#    Odin: AP = shim/out/b4q-boot.tar, download mode (Vol-down + Vol-up + USB)
+#    Heimdall (if your version supports this model):
+heimdall flash --BOOT shim/out/shim-boot.img
+```
+
+The exact partition names on a given firmware should be checked in
+`/dev/block/by-name/` first. Flashing only `boot` leaves Android's other
+partitions intact, but `userdata` is Android's data partition.
+
+The b4q boot partition is 100 MiB (`BOARD_BOOTIMAGE_PARTITION_SIZE =
+104857600`); the shim image is ~0.6 MB.
+
+## 8. First hardware boot plan
+
+1. **Shim only** (no payload), DTB appended, `SEANDROIDENFORCE` footer.
+   Expected: text on the panel from the framebuffer console, then the GIC,
+   PSCI/SMCCC and UFS probe lines, then `RESET in ...` and a reboot. If the
+   screen stays black, stop: do not flash a payload.
+2. **Payload without iOS root**: kernel + ADT, `rd=ufsroot0` but no HFS image.
+   Expected: XNU early console, `SWEET UFS` probe, then a root-mount panic or
+   `rd` failure. This proves the payload/ADT handoff.
+3. **Full root in `userdata`**: expect the persistent log ring plus console
+   output. First boot is slow; the panel may show the Apple logo for minutes.
+4. Only then debug iOS: SpringBoard, HID, display, UFS writes.
+
+If the panel never lights up, the fallbacks are: UART over the QUPv3 SE7
+`qcom,qup_uart@99c000` (the base DTS `stdout-path`; no physical access tested)
+or the persistent log ring once UFS works.
+
+## 9. Known gaps and risks
+
+- **No physical test.** Everything in §0 is static validation.
+- **XNU compile unverified** for 0082 (it is a small C change, but the kernel
+  has not been built).
+- **Kernel patch assumptions**: PPI 27, GICR stride, and the high-memory window
+  are derived from the FDT. They are the most likely first-boot failures.
+- **Samsung boot format**: boot header v2 + `SEANDROIDENFORCE` is standard for
+  Samsung custom kernels, but the stock b4q boot image was not parsed here to
+  confirm the footer/offset choices.
+- **AVB/vbmeta**: unlocking is required. Flashing `boot` may still trip
+  verified boot on some firmware; be ready to restore the stock images.
+- **Touch/power**: no touch and no power/volume-down keys until the RPMh,
+  GENI SE1 and PMK8350 PON work is done. Volume-up is the only key.
+- **Battery**: default `SweetBattery` fallback is static; `sweetbattery=1`
+  would drive the sweet PM6150 path and must not be used on b4q.
+- **USB**: patches 0072–0081 are retained. The b4q USB3 DWC is at `0xa600000`
+  but the PHY/wrapper/clock layout differs from `sweet`; USB networking is
+  unverified. Do not rely on it for logs yet.
+- **Display**: CPU rendering only; no GPU/DSI driver. The iPhone X image is
+  letterboxed.
+- **Cooling/power**: no thermal, charger or fuel-gauge control.
+
+## 10. Local artifacts (not in git)
+
+- iPhone X IPSW:
+  `D:\ios-b4q\src\iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw`
+- Stock b4q dumps / decompiled sources:
+  `D:\ios-b4q\research\b4q\` (dtb.img, dtbo.img, b4q-main.dts,
+  dtbo/overlay-00…, hw/zinitix.c, hw/stmfts.c)
+- Extracted base DTB: `D:\ios-b4q\work\ios-b4q\dtb\b4q-main.dtb`
+- Pristine upstream: `D:\ios-b4q\work\ios-sweet`
+- Patched XNU validation tree (all 82 patches applied):
+  `C:\Users\vicen\AppData\Local\Temp\opencode\xnu-8796.141.3`
+- This working tree: `D:\ios-b4q\work\ios-b4q` (remote
+  `https://github.com/vizPilot/ios-b4q.git`)
+
+`research/`, `dtb/`, `backup/`, `recovery/`, `shim/out/` and `xnu/out*/` are
+gitignored. `site/` is the upstream hackiosx community-site snapshot; it has
+not been updated for b4q.
+
+## 11. Handoff / next actions
+
+Done in this pass (2026-12-08):
+
+- Retargeted shim/ADT/patch series to the FDT-derived b4q constants; validated
+  all 82 patches against `xnu-8796.141.3`.
+- Rewrote `README.md`, `AGENTS.md`, `docs/b4q-hardware.md`, `xnu/README.md`,
+  `docs/QEMU_TESTING.md` and this file for b4q.
+- Added patch 0082 (b4q board gate + volume-up poll + skipped sweet touch init),
+  `tools/mkodin-tar.sh`, and the Samsung `SEANDROIDENFORCE` footer.
+- Rebuilt the shim, boot image and Odin tar; ran `validate-repo.py` under WSL.
+- Syntax-checked the 0082 b4q key block with a standalone aarch64 harness.
+- Fixed `shim/build.sh` to resolve payload/DTB paths against the caller's
+  directory (the script `cd`s into `shim/`), and `mkadt.py` to reject a missing
+  output path instead of writing a file named `--highmem`.
+
+Next, in order:
+
+1. Commit the tree; install `gh` / set a token and run the kernel CI.
+2. Fix compile errors from the first CI run (0082 is the only new C code).
+3. On hardware, run the shim-only diagnostic image; record the framebuffer
+   output and probe results in this file.
+4. If the shim boots: build/load the payload, then the iOS root; capture the
+   persistent log.
+5. Port the b4q SPMI/PON keys (PMK8350 `0x1300`) and the MAX77705 charger.
+6. Port Zinitix ZTW522: RPMh L7 vote, QUPv3 SE1 GENI config, zinitix protocol
+   from `research/b4q/hw/zinitix.c`, then `sweet_hid_touch`.
+7. Add hall/fold and thermal; then revisit USB networking on b4q.
+
+## 12. Provenance and credits
+
+Built on Apple's open-source XNU, IOHIDFamily, libpthread and hfs releases;
+BearSSL; `blacktop/darwin-xnu-build`; `ipsw`; and the `ios-sweet` project.
+b4q constants come from Samsung's and Qualcomm's published SM8475 kernel /
+device-tree sources, LineageOS `android_device_samsung_b4q`, and the stock
+`dtb.img`/`dtbo.img` dumps in `research/b4q/`. iOS itself is Apple's and is not
+distributed here.
