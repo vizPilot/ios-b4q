@@ -438,15 +438,39 @@ Payload image prepared locally (2026-12-09, not flashed):
   bytes, SHA256
   `b500999680583c774b0c5d577bb773f4df993a17905b993368ce2a47279fd1aa`).
 
+First payload boot attempt on hardware (2026-12-09, user-operated b4q):
+
+- The user flashed the payload image above. The device did **not** reach XNU;
+  it showed the shim's blue panic screen. Photo: `D:\b4q\b4q-panic.jpg`
+  (EXIF orientation 6, so displayed rotated). This model cannot view images;
+  the values below come from local Windows OCR of the photo, so treat the
+  long hex strings as approximate.
+- OCR-readable fields: `PANIC SYNC`, `STAGE loader`, `ESR 0x96000010`
+  (data abort taken from the same EL; DFSC `0x10` = synchronous external
+  abort), and a fault address of `0x101004000`. That address equals the
+  kernel `__TEXT` physical destination computed from
+  `phys_base=0x100000000` (`virt_base=0xfffffe0006000000`). `ELR`, `FAR`,
+  `SPSR`, `X0` and `X30` OCR as garbled hex (`...80B...`, `...02B3E8`,
+  `...FEEDFACF`, `3030454646464646`), so the exact faulting access is not yet
+  known.
+- Interpretation to verify, **not a conclusion**: the shim panicked inside
+  `loader_boot()` (stage `loader`) while reading the payload or writing the
+  kernel segments around the high bank (`0x1_01004000`). Either ABL placed the
+  16.6 MB ramdisk somewhere not accessible with the MMU off, or the assumed
+  4 GB..8 GB high bank is not what the live b4q FDT/ABL exposes. The next step
+  is to read the **live** memory map from TWRP before changing the layout.
+- Recovery path remains: original `boot` backup at `D:\b4q\boot.img`; TWRP is
+  on the `recovery` partition.
+
 Next, in order:
 
-1. Confirm what the device booted into after the shim's timed reset (stock,
-   TWRP, blank or bootloop) and transcribe the other shim lines/values from the
-   photo.
-2. Flash the payload boot image (TWRP `dd` or Odin AP tar) after confirming the
-   user can return to TWRP/Download mode, then capture the framebuffer. Expect
-   either early XNU output or a hang/panic; there is no iOS root yet, so a
-   "no root device" stop is a valid result. Record exactly what is seen.
+1. From TWRP/ADB, dump the live FDT memory node and `/proc/iomem` System RAM
+   ranges (`/proc/device-tree/memory/reg`, `/proc/iomem`), plus the chosen
+   initrd address for the running TWRP image. Use that to fix `mkadt.py`
+   high-vs-low memory and/or the ramdisk placement assumption.
+2. Rebuild the ADT/payload/boot image with the corrected memory layout and
+   retry the payload boot. Capture the framebuffer; expect either early XNU
+   output or a new panic.
 3. If the payload boots, install the iOS root into `userdata` and debug iOS.
 4. Port b4q SPMI/PMIC GPIO keys (PM8350 GPIO 6 vol-up, PMK8350 PON pwr/resin)
    and MAX77705 charger.
