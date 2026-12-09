@@ -523,6 +523,10 @@ XNU panic on the corrected payload (2026-12-09, user-operated b4q):
   wraps the `CNTP_CTL_EL0` write in `#if SWEET_BOARD_B4Q` / `#else` and does
   not touch the physical timer on b4q. Verified with `patch -p1 --dry-run`
   against the post-0082 tree before rebuilding.
+- Binary check on the rebuilt kernel: `_fiq_context_init` now disassembles to
+  `mrs x8, DAIF; tbz w8,#7,<assert>; mov w8,#1; msr CNTV_CTL_EL0, x8; ret`.
+  The `msr CNTP_CTL_EL0, x8` (`d51be228`) instruction is gone; only the virtual
+  timer is programmed.
 - Recovery path remains: original `boot` backup at `D:\b4q\boot.img`; TWRP is
   on the `recovery` partition.
 
