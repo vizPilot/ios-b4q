@@ -392,6 +392,20 @@ Done in this pass (2026-12-08):
   SHA256 `9101a9cdf05a24d1359e61a6eaa67504015b31c7f3c9dbd1d8f5fefbfead57ca`).
   Artifacts: `xnu-kernel` (artifact 16296979664), `xnu-build-log`
   (16296924554), `xnu-buildtree` (16295043611).
+- **Kernel CI rebuild with 0083 succeeded** (run `48337783920`, push of
+  commit `6a5fcce`, 2026-12-09): produced `kernel.development.sweet`
+  (17,188,480 bytes, SHA256
+  `6890a42776a43a6810e8ed95fc12570596fb09013725b519ac328ee1c0bea905`),
+  artifact `xnu-kernel` 16302772635. Repackaged `shim/out/payload.bin`
+  (16,596,064 B; same 10 segments, `__TEXT` PA `0x841004000`, entry PA
+  `0x84148c488`), `shim/out/shim-boot.img` (17,195,024 B, SHA256
+  `6498a597a9d92ce9d6ba3ff72defb3a62057864015893b98bcab0ef5e38d5188`)
+  and `shim/out/b4q-payload-boot.tar` (17,203,200 B, SHA256
+  `940ca4ca65b5df0436353b4f4392780f0c68626172847943a3f5af9dafd487dd`).
+- The earlier `ed3f5e3` kernel (before 0083) **was** boot-tested on hardware:
+  the shim loaded it, XNU ran and reached `_fiq_context_init`, then panicked
+  on the `CNTP_CTL_EL0` write (see §11). The "not boot-tested" note below is
+  therefore historical.
 - The Xcode 16 `iig`/`IORPC.kernelContent` incompatibility did **not**
   manifest for this xnu-8796 build (the diagnostics step found no
   `kernelContent` references in generated `.iig.cpp` output). The only
@@ -514,10 +528,12 @@ XNU panic on the corrected payload (2026-12-09, user-operated b4q):
 
 Next, in order:
 
-1. Rebuild the kernel with patch 0083 (push to `xnu/patches/**` triggers the
-   `xnu` workflow), repackage `payload.bin` and the boot image, and retry on
-   hardware. Expect either the next early-XNU stop or, with no iOS root, a
-   "no root device" stop.
+1. Flash the 0083 boot image (`shim/out/shim-boot.img`, SHA256
+   `6498a597a9d92ce9d6ba3ff72defb3a62057864015893b98bcab0ef5e38d5188`; Odin
+   tar SHA256
+   `940ca4ca65b5df0436353b4f4392780f0c68626172847943a3f5af9dafd487dd`) and
+   capture the framebuffer. Expect either the next early-XNU stop or, with no
+   iOS root, a "no root device" stop.
 2. If the payload boots further, install the iOS root into `userdata` and debug
    iOS.
 3. Port b4q SPMI/PMIC GPIO keys (PM8350 GPIO 6 vol-up, PMK8350 PON pwr/resin)
