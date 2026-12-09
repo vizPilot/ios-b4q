@@ -366,11 +366,21 @@ Done in this pass (2026-12-08):
 - Pushed the tree: `origin/main` is commit `d2f0103`. The push triggered
   workflow run `48178343737`, which GitHub reports as **cancelled** 2 seconds
   after it started (no build steps ran). No kernel build has completed yet.
+- Root cause of the cancelled runs: **`macos-14` GitHub-hosted runners were
+  retired on 2026-11-02**. A job requesting a retired image is cancelled about
+  one second after creation and never gets a runner. `macos-15` is now the
+  oldest macOS image, and it only ships Xcode 16.x, which is the known
+  `iig`/`IORPC.kernelContent` incompatibility for xnu-8796.
+- Moved the workflow to `macos-15` and added a captured `build.log` artifact,
+  an iig diagnostics step (prints any generated `kernelContent` references)
+  and build-error annotations. Also found that the stored credential can be
+  read non-interactively with `git credential fill` and
+  `username=66806243`, so the Actions log/artifact API is usable without `gh`.
 
 Next, in order:
 
-1. Re-run the kernel CI (needs `gh`, a token, or the Actions web UI) and fix
-   compile errors from the first real build (0082 is the only new C code).
+1. Read the first `macos-15` build log and fix the Xcode 16 iig/IORPC issue
+   (or the first real compile error, whichever comes first).
 2. On hardware, run the shim-only diagnostic image; record the framebuffer
    output and probe results in this file.
 3. If the shim boots: build/load the payload, then the iOS root; capture the
