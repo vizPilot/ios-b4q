@@ -376,16 +376,53 @@ Done in this pass (2026-12-08):
   and build-error annotations. Also found that the stored credential can be
   read non-interactively with `git credential fill` and
   `username=66806243`, so the Actions log/artifact API is usable without `gh`.
+- **Kernel CI build succeeded** on `macos-15` / Xcode 16.0 (run
+  `48325096919`, workflow_dispatch, commit `ed3f5e3`, 2026-12-09): step
+  `Build` finished with `XNU Build Done!` and produced
+  `kernel.development.sweet` (17,188,480 bytes, Mach-O arm64 `0xFEEDFACF`,
+  SHA256 `9101a9cdf05a24d1359e61a6eaa67504015b31c7f3c9dbd1d8f5fefbfead57ca`).
+  Artifacts: `xnu-kernel` (artifact 16296979664), `xnu-build-log`
+  (16296924554), `xnu-buildtree` (16295043611).
+- The Xcode 16 `iig`/`IORPC.kernelContent` incompatibility did **not**
+  manifest for this xnu-8796 build (the diagnostics step found no
+  `kernelContent` references in generated `.iig.cpp` output). The only
+  "error:" lines in the log are non-fatal `git apply` skip warnings from
+  darwin-xnu-build for already-upstream patches. The kernel has **not** been
+  boot-tested on hardware.
+
+First real hardware result (2026-12-09, user-operated b4q):
+
+- Device was in TWRP (`adb devices -l`: `R5CT82LTBZF`, `recovery`,
+  `product:twrp_b4q`, `model:SM_F721B`, `device:b4q`); bootloader unlocked.
+  Backup of the original `boot` is at `D:\b4q\boot.img` (100,663,296 bytes),
+  matching `/dev/block/by-name/boot` (`/dev/block/sda25`, 100,663,296 bytes).
+- The user flashed the **shim-only** diagnostic image themselves. Local image:
+  `D:\ios-b4q\work\ios-b4q\shim\out\shim-boot.img`, 602,128 bytes, SHA256
+  `c2de8159a5d2dbba84cfaddfa06cc49bdd785b8bc3a1f10d5aeb1416cb881f54e`.
+  It contains no XNU/iOS payload and does not touch `userdata`.
+- **Observed on the device framebuffer** (reported by the user; photo saved as
+  `D:\b4q\b4q-ios.jpg`, not viewable in this model): the shim drew its
+  diagnostic lines and reached `UFS probe done, reset in ~3 min`. This matches
+  `shim/shim.c`: after `loader_boot()` and `test_ufs()` the shim intentionally
+  delays ~180 s and resets, before MMU/payload code.
+- **Reset confirmed by the user:** the device rebooted by itself after ~3 min,
+  as expected for that shim path. This is the first confirmation that this shim
+  image executes on real b4q hardware and that the framebuffer console works.
+- Still **unverified**: the exact preceding diagnostic lines/values (need the
+  user to transcribe them or OCR the photo), what the device booted into after
+  the reset (stock/TWRP/bootloop), and all XNU/iOS behaviour. Do not claim the
+  kernel or iOS boots.
 
 Next, in order:
 
-1. Read the first `macos-15` build log and fix the Xcode 16 iig/IORPC issue
-   (or the first real compile error, whichever comes first).
-2. On hardware, run the shim-only diagnostic image; record the framebuffer
-   output and probe results in this file.
-3. If the shim boots: build/load the payload, then the iOS root; capture the
-   persistent log.
-4. Port the b4q SPMI/PON keys (PMK8350 `0x1300`) and the MAX77705 charger.
+1. Confirm what the device booted into after the shim's timed reset (stock,
+   TWRP, blank or bootloop) and transcribe the other shim lines/values from the
+   photo.
+2. Package the CI-built `kernel.development.sweet` + generated ADT as a shim
+   payload and boot it on hardware (no iOS root yet); capture the screen.
+3. If the payload boots, install the iOS root into `userdata` and debug iOS.
+4. Port b4q SPMI/PMIC GPIO keys (PM8350 GPIO 6 vol-up, PMK8350 PON pwr/resin)
+   and MAX77705 charger.
 5. Port Zinitix ZTW522: RPMh L7 vote, QUPv3 SE1 GENI config, zinitix protocol
    from `research/b4q/hw/zinitix.c`, then `sweet_hid_touch`.
 6. Add hall/fold and thermal; then revisit USB networking on b4q.
