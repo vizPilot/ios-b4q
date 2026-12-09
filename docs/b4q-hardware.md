@@ -14,17 +14,22 @@ SM8475/Samsung sources, not from the `sweet` project. The files in
 ## Memory
 
 The base tree's `/memory` node is empty (`reg = <0 0 0 0>`); ABL fills it at
-boot. The port deliberately manages only the upper DDR bank:
+boot. `/proc/iomem` from TWRP on the device shows the upper DDR bank at
+`0x8_00000000` (32 GiB), **not** at 4 GiB. The port manages a clean slice of
+that bank:
 
 | | |
 | --- | --- |
-| Managed base | `0x100000000` |
-| Managed size | `0x100000000` (4 GiB) |
-| ADT `dram-base` / `dram-size` | `0x100000000` / `0xfff00000` (last 1 MiB reserved for the panic log) |
+| High System RAM | `0x800000000..0x97fffffff` (with reserved carve-outs) |
+| Clean managed range | `0x840000000..0x93d6cffff` |
+| Managed base | `0x840000000` |
+| Managed size | `0xfd400000` (~3.96 GiB) |
+| ADT `dram-base` / `dram-size` | `0x840000000` / `0xfd300000` (top 1 MiB of the `0xfd400000` window reserved for the panic log) |
 
-Keeping the whole window above 4 GiB avoids every Qualcomm low-bank carve-out
-(hyp, TZ, ADSP/CDSP, modem, splash, SMEM). The phone has 8 GiB; the rest is not
-used by XNU yet.
+The reserved high carve-outs start at `0x93d6d0000`, so the managed window
+stops below them. Keeping XNU in this clean high range avoids the Qualcomm
+low-bank carve-outs (hyp, TZ, ADSP/CDSP, modem, splash, SMEM). The phone has
+8 GiB; the rest of the high bank is not used by XNU yet.
 
 ## Interrupt controller and timers
 

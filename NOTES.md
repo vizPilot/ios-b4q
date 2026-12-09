@@ -24,7 +24,8 @@ What **has** been verified in this workspace:
   single `boot.img` entry and an `.md5` file.
 - `tools/mkadt.py --highmem` emits the expected b4q ADT:
   `D22AP|iPhone10,3|samsung,b4q|qcom,sm8475|AppleARM`, DRAM base
-  `0x100000000`, size `0xfff00000`.
+  `0x840000000`, size `0xfd300000` (from a `0xfd400000` window; the live TWRP
+  `/proc/iomem` puts the high bank at 32 GiB, not 4 GiB).
 - `tools/extract-dtb.py` extracts the base FDT (410,493 bytes) from the stock
   Samsung `dtb.img`.
 - The repository validators pass under WSL (`tools/validate-repo.py`: 82
@@ -84,10 +85,13 @@ The full table with provenance is in
 | Charger | MAX77705, SE15 `i2c@880000`, addr `0x66`, IRQ PM8350C GPIO 5 | overlay `fragment@71` |
 | Hall / fold | TLMM GPIO 0xa9, active low | overlay `hall_ic` |
 
-The base `/memory` node is empty; ABL fills it. The port manages only
-`0x100000000` + 4 GiB (`dram-size 0xfff00000`, last 1 MiB reserved for the panic
-log). That avoids every low-bank Qualcomm carve-out (hyp, TZ, ADSP/CDSP, modem,
-splash, SMEM); the other half of the 8 GiB is unused for now.
+The base `/memory` node is empty; ABL fills it. TWRP's live `/proc/iomem`
+shows the second DDR bank at `0x8_00000000` (32 GiB), not 4 GiB. The port
+manages the clean slice `0x840000000..0x93d6cffff` (`dram-size 0xfd300000` from
+a `0xfd400000` window; last 1 MiB reserved for the panic log). High reserved
+carve-outs start at `0x93d6d0000`. This avoids every low-bank Qualcomm carve-out
+(hyp, TZ, ADSP/CDSP, modem, splash, SMEM); the rest of the 8 GiB is unused for
+now.
 
 ## 3. Board layer changes
 
@@ -113,7 +117,7 @@ splash, SMEM); the other half of the 8 GiB is unused for now.
 - 8 CPU nodes, MPIDR `core << 8`.
 - `--highmem --dump` output:
   `compatible = 'D22AP|iPhone10,3|samsung,b4q|qcom,sm8475|AppleARM'`,
-  `dram-base = 0x100000000`, `dram-size = 0xfff00000`.
+  `dram-base = 0x840000000`, `dram-size = 0xfd300000` (window `0xfd400000`).
 - Without `research/ipsw-x/d22ap.adt` the `/product` node is omitted (warning).
   Extract it from the iPhone X IPSW before a real userland boot; otherwise
   MobileGestalt sees an incomplete device.
@@ -453,30 +457,42 @@ First payload boot attempt on hardware (2026-12-09, user-operated b4q):
   `SPSR`, `X0` and `X30` OCR as garbled hex (`...80B...`, `...02B3E8`,
   `...FEEDFACF`, `3030454646464646`), so the exact faulting access is not yet
   known.
-- Interpretation to verify, **not a conclusion**: the shim panicked inside
-  `loader_boot()` (stage `loader`) while reading the payload or writing the
-  kernel segments around the high bank (`0x1_01004000`). Either ABL placed the
-  16.6 MB ramdisk somewhere not accessible with the MMU off, or the assumed
-  4 GB..8 GB high bank is not what the live b4q FDT/ABL exposes. The next step
-  is to read the **live** memory map from TWRP before changing the layout.
+- Cause found from TWRP on the same device: the high DDR bank is at
+  **`0x8_00000000` (32 GiB)**, not at 4 GiB. `/proc/iomem` shows
+  `800000000-97fffffff : System RAM` with reserved high carve-outs starting at
+  `93d6d0000`; the clean range is `840000000..93d6cffff`. The old
+  `phys_base=0x100000000` address is a hole, so the shim's external abort at
+  `0x101004000` was a bad high-memory assumption, not a ramdisk problem.
+  TWRP's own ramdisk is loaded low at `0xb5c30000..0xb7ffea0b`, which is
+  accessible with the MMU off.
+- `/proc/device-tree/memory/reg` from TWRP (big-endian cells) is:
+  `<0x80000000 0x6a000000>`, `<0xeed00000 0x11300000>`,
+  `<0x800000000 0x3ab00000>`, `<0x840000000 0x01400000>`,
+  `<0x83b100000 0x01e00000>`. MemTotal 7,400,216 kB.
+- Fixed `tools/mkadt.py --highmem` to `HIGH_PHYS_BASE=0x840000000`,
+  `HIGH_MEM_SIZE=0xfd400000`; the emitted ADT now has
+  `dram-base=0x840000000`, `dram-size=0xfd300000` (end `0x93d300000`, panic log
+  at `0x93d300000..0x93d3fffff`). Rebuilt `shim/out/payload.bin`
+  (16,596,064 B; `__TEXT` PA `0x841004000`, entry PA `0x84148c488`) and
+  `shim/out/shim-boot.img` (17,195,024 B, SHA256
+  `bf91fc91f8e3ceb5e4cfddefd3f70d0d331d8394ea48a1bc0d7388fe339ca903`);
+  Odin tar SHA256
+  `14fecca2a9c2b72bc5d693d326f905b54bb3d6a17e919e9c9adb53699baa315c`.
+  All segments were host-checked inside the new window. **Not flashed yet.**
 - Recovery path remains: original `boot` backup at `D:\b4q\boot.img`; TWRP is
   on the `recovery` partition.
 
 Next, in order:
 
-1. From TWRP/ADB, dump the live FDT memory node and `/proc/iomem` System RAM
-   ranges (`/proc/device-tree/memory/reg`, `/proc/iomem`), plus the chosen
-   initrd address for the running TWRP image. Use that to fix `mkadt.py`
-   high-vs-low memory and/or the ramdisk placement assumption.
-2. Rebuild the ADT/payload/boot image with the corrected memory layout and
-   retry the payload boot. Capture the framebuffer; expect either early XNU
-   output or a new panic.
-3. If the payload boots, install the iOS root into `userdata` and debug iOS.
-4. Port b4q SPMI/PMIC GPIO keys (PM8350 GPIO 6 vol-up, PMK8350 PON pwr/resin)
+1. Flash the corrected payload image (TWRP `dd` or Odin AP tar) and capture the
+   framebuffer. Expect either early XNU output or a new panic; there is no iOS
+   root yet, so a "no root device" stop is a valid result.
+2. If the payload boots, install the iOS root into `userdata` and debug iOS.
+3. Port b4q SPMI/PMIC GPIO keys (PM8350 GPIO 6 vol-up, PMK8350 PON pwr/resin)
    and MAX77705 charger.
-5. Port Zinitix ZTW522: RPMh L7 vote, QUPv3 SE1 GENI config, zinitix protocol
+4. Port Zinitix ZTW522: RPMh L7 vote, QUPv3 SE1 GENI config, zinitix protocol
    from `research/b4q/hw/zinitix.c`, then `sweet_hid_touch`.
-6. Add hall/fold and thermal; then revisit USB networking on b4q.
+5. Add hall/fold and thermal; then revisit USB networking on b4q.
 
 ## 12. Provenance and credits
 

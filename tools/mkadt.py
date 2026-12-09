@@ -18,12 +18,14 @@ MEM_SIZE = 0x4d000000
 # and the kernel hangs right after "kdp_core zlib memory" — reproduced on QEMU
 # and independently on ios-fajita.
 PANIC_LOG_SIZE = 0x100000
-# --highmem (phone only): the whole upper DDR bank. The b4q live FDT has an
-# empty memory node (ABL fills it); an 8 GB SM8475 exposes 4 GB in the high
-# bank at 0x1_00000000. Every fixed reserved-memory carve-out in the b4q FDT
-# lives in the low bank, so 4 GB..8 GB is the conservative managed range.
-HIGH_PHYS_BASE = 0x100000000
-HIGH_MEM_SIZE = 0x100000000
+# --highmem (phone only): the upper DDR bank. The b4q live FDT has an empty
+# memory node (ABL fills it), and /proc/iomem from TWRP shows the second bank
+# at 0x8_00000000 (32 GiB), not at 4 GiB: the clean high range is
+# 0x840000000..0x93d6cffff (reserved high carve-outs start at 0x93d6d0000).
+# Use 0x840000000 with a 2 MiB-aligned size that stops below those carve-outs;
+# the top 1 MiB of the managed window is the panic log.
+HIGH_PHYS_BASE = 0x840000000
+HIGH_MEM_SIZE = 0xfd400000
 # /arm-io children are relative to this; it must not be 0 (serial_init bails).
 # The b4q /soc is at 0, but this synthetic base keeps the ADT arm-io aperture
 # nonzero; GIC regs below are expressed relative to it.
