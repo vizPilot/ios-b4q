@@ -413,13 +413,40 @@ First real hardware result (2026-12-09, user-operated b4q):
   the reset (stock/TWRP/bootloop), and all XNU/iOS behaviour. Do not claim the
   kernel or iOS boots.
 
+Payload image prepared locally (2026-12-09, not flashed):
+
+- Extracted the real D22AP device tree from the local IPSW
+  (`Firmware/all_flash/DeviceTree.d22ap.im4p`) to
+  `research/ipsw-x/d22ap.adt` (186,084 bytes; gitignored).
+- Regenerated `shim/out/b4q.adt` with `tools/mkadt.py --highmem`: 12,772
+  bytes, `dram-base=0x100000000`, `dram-size=0xfff00000`,
+  `embedded-panic-log-size=0x100000`, `/product` present (63 props) and
+  children include `product` and `sweet-ufs`.
+- Packed `xnu/out/kernel.development.sweet` (the CI kernel above) with
+  `tools/mkpayload.py` into `shim/out/payload.bin` (16,596,064 bytes): magic
+  `SWEETXNU`, 10 segments, `virt_base=0xfffffe0006000000`,
+  `entry=0xfffffe000748c488`, `kernel_end=0xfffffe00084c4000`,
+  `phys_base=0x100000000`, `mem_size=0xfff00000`. A host-side check confirmed
+  every segment lands inside `[phys_base, phys_base+mem_size)` and the embedded
+  ADT parses with the expected values.
+- Built `shim/out/shim-boot.img` with the payload as ramdisk:
+  17,195,024 bytes, SHA256
+  `1b510b1a679fa45857b554876ff8ce6921c89117f4c584d1b701c732ad1c19e7`;
+  `unpack_bootimg` confirms header v2, kernel 180,224 B, ramdisk 16,596,064 B,
+  DTB 410,493 B, pagesize 4096, and the `SEANDROIDENFORCE` footer is present.
+  Also created the Odin AP tar `shim/out/b4q-payload-boot.tar` (17,203,200
+  bytes, SHA256
+  `b500999680583c774b0c5d577bb773f4df993a17905b993368ce2a47279fd1aa`).
+
 Next, in order:
 
 1. Confirm what the device booted into after the shim's timed reset (stock,
    TWRP, blank or bootloop) and transcribe the other shim lines/values from the
    photo.
-2. Package the CI-built `kernel.development.sweet` + generated ADT as a shim
-   payload and boot it on hardware (no iOS root yet); capture the screen.
+2. Flash the payload boot image (TWRP `dd` or Odin AP tar) after confirming the
+   user can return to TWRP/Download mode, then capture the framebuffer. Expect
+   either early XNU output or a hang/panic; there is no iOS root yet, so a
+   "no root device" stop is a valid result. Record exactly what is seen.
 3. If the payload boots, install the iOS root into `userdata` and debug iOS.
 4. Port b4q SPMI/PMIC GPIO keys (PM8350 GPIO 6 vol-up, PMK8350 PON pwr/resin)
    and MAX77705 charger.
