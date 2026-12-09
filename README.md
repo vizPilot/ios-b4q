@@ -24,7 +24,7 @@ board-specific parts, which is the porting model `ios-sweet` itself documents.
 
 | Area | State |
 | --- | --- |
-| XNU 8796 patch series | Retargeted to b4q constants; all 82 patches apply to `xnu-8796.141.3` |
+| XNU 8796 patch series | Retargeted to b4q constants; all 83 patches apply to `xnu-8796.141.3` |
 | Boot shim | Builds for b4q: GICD/GICR, 19.2 MHz timer, PPI 27, PSCI, UFS, framebuffer console |
 | Memory map | Upper DDR bank at `0x8_00000000`; clean managed window `0x840000000..0x93d6cffff`; ADT `samsung,b4q`/`qcom,sm8475` |
 | CPU | 8 cores enumerated (1× X2, 3× A710, 4× A510), PSCI `CPU_ON`, MPIDR Aff1 = core |
@@ -49,7 +49,7 @@ board-specific parts, which is the porting model `ios-sweet` itself documents.
 
 The `SWEET` name is kept for the XNU machine config, hooks and helper
 functions. It is the board-config identifier, not a hardware claim; retargeting
-its constants was safer than renaming every symbol in an 82-patch series.
+its constants was safer than renaming every symbol in an 83-patch series.
 
 ## How it boots
 

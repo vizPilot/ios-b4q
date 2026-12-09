@@ -11,12 +11,13 @@ useful for the generic parts but its board constants do not apply here.
 
 What **has** been verified in this workspace:
 
-- All **82** XNU patches apply in order to a clean `xnu-8796.141.3` checkout
+- All **83** XNU patches apply in order to a clean `xnu-8796.141.3` checkout
   (macOS 13.5 / iOS 16-generation drop), after the libpthread, BearSSL and HFS
   staging scripts. `git apply --check` is clean; no rejected hunks. Patch 0082
   was also checked by compiling its new b4q block standalone with
   `aarch64-linux-gnu-gcc -Wall -Wextra -fsyntax-only` (a stub harness; not a
-  kernel build).
+  kernel build). Patch 0083 was checked with `patch -p1 --dry-run` against the
+  post-0082 tree.
 - The boot shim cross-builds for b4q (`shim/out/Image`, 180,224 bytes,
   `shim/out/shim-boot.img`, 602,128 bytes, ending in `SEANDROIDENFORCE`). The
   host framebuffer-console test builds.
@@ -28,7 +29,7 @@ What **has** been verified in this workspace:
   `/proc/iomem` puts the high bank at 32 GiB, not 4 GiB).
 - `tools/extract-dtb.py` extracts the base FDT (410,493 bytes) from the stock
   Samsung `dtb.img`.
-- The repository validators pass under WSL (`tools/validate-repo.py`: 82
+- The repository validators pass under WSL (`tools/validate-repo.py`: 83
   patches, 16 Python tools, 8 shell scripts). `tools/check-exports.py` cannot
   run without a linked kernel + all-symbols dump, which requires the macOS CI
   build.
@@ -56,7 +57,7 @@ This follows `ios-sweet`'s model: keep the generic XNU/userland work and replace
 only the board-specific layer.
 
 - The XNU **machine config is still called `SWEET`** and the drivers are still
-  `sweet_*.c`, to avoid renaming symbols across an 82-patch series. They are
+  `sweet_*.c`, to avoid renaming symbols across an 83-patch series. They are
   board-config identifiers, not a claim about the phone.
 - The ADT still identifies as **iPhone10,3 / D22 / D22AP** because the iOS
   userland requires the iPhone X identity. Only the platform `compatible` list
@@ -139,6 +140,7 @@ device-specific patches:
 | 0058, 0060, 0071 | HID/touch geometry and edge behaviour (see §5) |
 | 0065, 0078 | SMP topology: 8 cores, core 7 = X2 |
 | 0082 | b4q board gate, disable sweet keys/touch MMIO, log the missing SPMI/Zinitix drivers |
+| 0083 | b4q: skip the `CNTP_CTL_EL0` write (QHEE traps EL1 physical-timer access) |
 
 Patches 0060/0062/0063 still contain the **sweet** SPMI/PM6150 and Goodix
 drivers. They remain compiled, but 0082 selects b4q branches so their MMIO
@@ -343,7 +345,7 @@ or the persistent log ring once UFS works.
   dtbo/overlay-00…, hw/zinitix.c, hw/stmfts.c)
 - Extracted base DTB: `D:\ios-b4q\work\ios-b4q\dtb\b4q-main.dtb`
 - Pristine upstream: `D:\ios-b4q\work\ios-sweet`
-- Patched XNU validation tree (all 82 patches applied):
+- Patched XNU validation tree (all 83 patches applied):
   `C:\Users\vicen\AppData\Local\Temp\opencode\xnu-8796.141.3`
 - This working tree: `D:\ios-b4q\work\ios-b4q` (remote
   `https://github.com/vizPilot/ios-b4q.git`)
@@ -357,13 +359,16 @@ not been updated for b4q.
 Done in this pass (2026-12-08):
 
 - Retargeted shim/ADT/patch series to the FDT-derived b4q constants; validated
-  all 82 patches against `xnu-8796.141.3`.
+  all 83 patches against `xnu-8796.141.3`.
 - Rewrote `README.md`, `AGENTS.md`, `docs/b4q-hardware.md`, `xnu/README.md`,
   `docs/QEMU_TESTING.md` and this file for b4q.
 - Added patch 0082 (b4q board gate, disabled sweet keys/touch, skipped sweet
   touch init), `tools/mkodin-tar.sh`, and the Samsung `SEANDROIDENFORCE` footer.
 - Rebuilt the shim, boot image and Odin tar; ran `validate-repo.py` under WSL.
 - Syntax-checked the 0082 b4q key block with a standalone aarch64 harness.
+- Added patch 0083 after the first hardware XNU run: b4q skips the
+  `CNTP_CTL_EL0` write because QHEE traps EL1 physical-timer accesses and XNU
+  aborted at `_fiq_context_init+0x14`.
 - Fixed `shim/build.sh` to resolve payload/DTB paths against the caller's
   directory (the script `cd`s into `shim/`), and `mkadt.py` to reject a missing
   output path instead of writing a file named `--highmem`.
@@ -478,16 +483,43 @@ First payload boot attempt on hardware (2026-12-09, user-operated b4q):
   `bf91fc91f8e3ceb5e4cfddefd3f70d0d331d8394ea48a1bc0d7388fe339ca903`);
   Odin tar SHA256
   `14fecca2a9c2b72bc5d693d326f905b54bb3d6a17e919e9c9adb53699baa315c`.
-  All segments were host-checked inside the new window. **Not flashed yet.**
+  All segments were host-checked inside the new window.
+- The user flashed this corrected image and **XNU started**: the shim's loader
+  printed its stages and jumped to the kernel (no more shim panic). XNU then
+  panicked on its own; photo `D:\b4q\b4q-xnupanic.jpg` (EXIF orientation 6).
+
+XNU panic on the corrected payload (2026-12-09, user-operated b4q):
+
+- OCR of the kernel panic: `panic(cpu 0 caller ...): Undefined kernel
+  instruction; pc=0xfffffe0007492348 instr=d51be228 at sleh.c:951`.
+- `pc - virt_base` resolves to `_fiq_context_init + 0x14` in the linked
+  `kernel.development.sweet`. `d51be228` disassembles to
+  `msr cntp_ctl_el0, x8`.
+- That instruction is exactly the physical-timer write in
+  `osfmk/arm64/machine_routines.c`:
+  `_enable_virtual_timer()` enables `CNTV_CTL_EL0` and then, "as a
+  precaution", writes `CNTP_CTL_EL0 = CNTP_CTL_EL0_IMASKED`. On b4q the
+  Qualcomm hypervisor (QHEE, EL2) does not grant EL1 access to the physical
+  timer, so that `msr` traps and returns as an undefined-instruction abort.
+- The only other timer references are virtual-timebase reads
+  (`CNTVCT_EL0`/`CNTV_TVAL_EL0`), which are fine; `ml_get_hwclock()` uses
+  `CNTVCT`, and there is no `CNTPCT_EL0` access. So this is the only physical
+  timer access XNU makes.
+- Fix: new patch `xnu/patches/0083-sweet-b4q-skip-physical-timer.patch`
+  wraps the `CNTP_CTL_EL0` write in `#if SWEET_BOARD_B4Q` / `#else` and does
+  not touch the physical timer on b4q. Verified with `patch -p1 --dry-run`
+  against the post-0082 tree before rebuilding.
 - Recovery path remains: original `boot` backup at `D:\b4q\boot.img`; TWRP is
   on the `recovery` partition.
 
 Next, in order:
 
-1. Flash the corrected payload image (TWRP `dd` or Odin AP tar) and capture the
-   framebuffer. Expect either early XNU output or a new panic; there is no iOS
-   root yet, so a "no root device" stop is a valid result.
-2. If the payload boots, install the iOS root into `userdata` and debug iOS.
+1. Rebuild the kernel with patch 0083 (push to `xnu/patches/**` triggers the
+   `xnu` workflow), repackage `payload.bin` and the boot image, and retry on
+   hardware. Expect either the next early-XNU stop or, with no iOS root, a
+   "no root device" stop.
+2. If the payload boots further, install the iOS root into `userdata` and debug
+   iOS.
 3. Port b4q SPMI/PMIC GPIO keys (PM8350 GPIO 6 vol-up, PMK8350 PON pwr/resin)
    and MAX77705 charger.
 4. Port Zinitix ZTW522: RPMh L7 vote, QUPv3 SE1 GENI config, zinitix protocol

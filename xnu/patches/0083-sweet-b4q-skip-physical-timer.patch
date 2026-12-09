@@ -1,0 +1,22 @@
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2273,8 +2273,18 @@
+ 	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
+ 
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", cntvctl);
++#if SWEET_BOARD_B4Q
++	/*
++	 * b4q: the Qualcomm hypervisor (QHEE) runs at EL2 and does not grant
++	 * EL1 access to the physical timer. Writing CNTP_CTL_EL0 here traps
++	 * to EL2 and comes back as an undefined-instruction abort in
++	 * fiq_context_init(). XNU only drives the virtual timer (CNTV*) on
++	 * this board, so never touch the physical timer.
++	 */
++#else
+ 	/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */
+ 	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
++#endif
+ }
+ 
+ void
