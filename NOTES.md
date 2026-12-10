@@ -530,21 +530,80 @@ XNU panic on the corrected payload (2026-12-09, user-operated b4q):
 - Recovery path remains: original `boot` backup at `D:\b4q\boot.img`; TWRP is
   on the `recovery` partition.
 
+XNU on b4q, second payload (0083) and the UFS root panic (2026-12-09/10):
+
+- The user flashed the 0083 payload. XNU got past the physical-timer write and
+  ran the early kernel (all 8 CPUs up, zones, stackshot), then stopped in
+  `IOFindBSDRoot`: `panic(cpu 0 caller 0xfffffe0007a3d934): IOFindBSDRoot:
+  SWEET UFS root ufsroot0 unavailable: 5 @IOKitBSDInit.cpp:778`
+  (photo `D:\b4q\b4q-xnupanic2.jpg`). The caller resolves to
+  `_IOFindBSDRoot + 0xd2c`. errno 5 is `EIO`, returned by `sweet_ufs_init()`.
+- The earlier shim-only probe photo (`D:\b4q\b4q-ios.jpg`) was OCR'd and does
+  contain the UFS measurements: UFSHCI `ver=0x00000300`, `hce=1` and
+  `hcs=0x10f` (as read at the driver's 0x34/0x30 offsets), `is=0x400`,
+  `rsr=1`, ABL list base `0xff0b4000`, `dbr=0`, `nutrs=0x20`. The takeover
+  worked (`ours=0x80c5000`, `rsr=1`), then TUR x3, READ CAPACITY(10) and
+  READ(10) **all** returned `rc=4` with `ocs=0` and SCSI status `0x02`
+  (CHECK CONDITION). `ocs=0` proves the controller, UTRL/DMA and doorbell
+  path work; the rejection is at the SCSI/UPIU level, not DMA/IOMMU/highmem.
+  The XNU driver retries TUR three times and then reports `EIO`.
+- Still unknown at that point: the sense key/ASC and whether an explicit
+  REQUEST SENSE clears the condition.
+
+TWRP measurements without flashing (2026-12-10):
+
+- The b4q was in TWRP (`R5CT82LTBZF`, `product:twrp_b4q`), SELinux
+  permissive, kernel `5.10.168-android12-9-Flippity-`, `adb` working.
+  `/dev/sg3` maps to SCSI `0:0:0:0` (LUN 0); `sg4..sg8` are LUNs 1..5.
+  `/dev/ufs-bsg0` (char 241:3) also exists.
+- `tools/sgtest.c` is a static aarch64 SG_IO passthrough (read-only) built
+  with `aarch64-linux-gnu-gcc -static` and run from `/tmp`. On the device:
+  TUR succeeds; REQUEST SENSE(6) returns `70 00 00 40 06 01 cb 0a ...`
+  (sense key 0, ASC 0), so no unit attention is pending once a kernel has
+  initialized the link; READ CAPACITY(10) gives last LBA 62,305,279 with
+  4096-byte blocks (whole disk 498,442,240 x 512 B); READ(10) at LBA 1
+  returns `EFI PART`. The device, LUN 0, 4096-byte LBAs and the read path
+  are all healthy while TWRP runs.
+- The TWRP kernel clears the first-command condition itself, so this does
+  not reproduce the shim/XNU failure: both send their first UPIU right after
+  ABL with no sense handling, and XNU retries TUR three times but never reads
+  the sense data or sends REQUEST SENSE.
+- Response-UPIU layout confirmed from `include/uapi/scsi/scsi_bsg_ufs.h` and
+  the 5.10 `drivers/scsi/ufs/ufs.h`: byte 6 = response, byte 7 = SCSI status;
+  `struct utp_cmd_rsp` puts residual at 12..15, reserved at 16..31, sense
+  length at 32..33 and 18 sense bytes at 34..51. Linux copies sense only when
+  bytes 10..11 (data segment length) are nonzero. `shim/ufs.c` and
+  `sweet_ufs.c` both test `resp[6] || resp[7]`.
+
+Diagnostic image for the next flash (`shim/out/shim-boot.img`, no payload):
+602,128 bytes, SHA256
+`c9917dac3ccc4bab19b60c9b01d4f7f0b8099c0bb6946514929cfd08425d70e4`,
+kernel 180,224 B, DTB 410,493 B, boot header v2, `SEANDROIDENFORCE` footer.
+Console scale is now 2 (about 81 rows). It prints the real 0x28/0x2c HCS/HCE
+and the 0x30/0x34 words, then for TUR#1 the raw first 64 bytes of the
+response UPIU plus response/status/data-segment/sense-length/key/ASC, then
+REQUEST SENSE(6) and its 18 data bytes, TUR#2, READ CAPACITY, READ(10) LBA
+0-1, GPT and partitions, REPORT LUNS and TUR on LUNs 1..5. It holds the
+screen for 3 minutes and then resets (boot loop until recovery is booted).
+
 Next, in order:
 
-1. Flash the 0083 boot image (`shim/out/shim-boot.img`, SHA256
-   `6498a597a9d92ce9d6ba3ff72defb3a62057864015893b98bcab0ef5e38d5188`; Odin
-   tar SHA256
-   `940ca4ca65b5df0436353b4f4392780f0c68626172847943a3f5af9dafd487dd`) and
-   capture the framebuffer. Expect either the next early-XNU stop or, with no
-   iOS root, a "no root device" stop.
-2. If the payload boots further, install the iOS root into `userdata` and debug
-   iOS.
-3. Port b4q SPMI/PMIC GPIO keys (PM8350 GPIO 6 vol-up, PMK8350 PON pwr/resin)
+1. Flash the diagnostic shim and photograph the screen. Read TUR#1: CHECK
+   CONDITION with sense key 6 (ASC 0x29/0x00) followed by a good TUR#2 means
+   a unit attention after ABL; a good TUR#1 means the condition was
+   transient. A key of 5 or 2 points at the UPIU/CDB/device state and the raw
+   words show the offending field.
+2. Fix `sweet_ufs_init()`/`ufs_scsi()` accordingly: on response/status, read
+   the sense at 34..51 and the data segment length at 10..11, acknowledge the
+   condition (REQUEST SENSE once) and retry the command before returning EIO.
+   Also correct `REG_HCS`/`REG_HCE` to 0x28/0x2C. Then reflash the payload and
+   expect the next early-XNU stop or a "no root device" stop.
+3. Install the iOS root into `userdata` and debug iOS.
+4. Port b4q SPMI/PMIC GPIO keys (PM8350 GPIO 6 vol-up, PMK8350 PON pwr/resin)
    and MAX77705 charger.
-4. Port Zinitix ZTW522: RPMh L7 vote, QUPv3 SE1 GENI config, zinitix protocol
+5. Port Zinitix ZTW522: RPMh L7 vote, QUPv3 SE1 GENI config, zinitix protocol
    from `research/b4q/hw/zinitix.c`, then `sweet_hid_touch`.
-5. Add hall/fold and thermal; then revisit USB networking on b4q.
+6. Add hall/fold and thermal; then revisit USB networking on b4q.
 
 ## 12. Provenance and credits
 

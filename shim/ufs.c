@@ -60,6 +60,47 @@ static struct utrd utrl[32] __attribute__((aligned(1024)));
 static struct ucd ucd __attribute__((aligned(128)));
 static uint8_t data[2 * BLOCK] __attribute__((aligned(4096)));
 
+/* Everything the last command reported, for diagnostics. */
+struct result {
+	uint32_t rc, ocs, resp, status;
+	uint8_t raw[64];		/* first 64 bytes of the response UPIU */
+};
+static struct result last;
+
+static uint32_t gen32(const uint8_t *p)
+{
+	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/*
+ * Diagnose the last response. The field offsets after the 12-byte header are
+ * controller/spec dependent (residual, sense length, sense data), so the raw
+ * first 64 bytes are dumped separately; these lines decode the likely
+ * candidates. Sense layout: [2]&0xf = key, [12] = ASC, [13] = ASCQ.
+ */
+static void dump_last(const char *tag)
+{
+	con_hex2(tag, "rc=", last.rc, "ocs=", last.ocs);
+	con_hex2(tag, "rsp=", last.raw[6], "st=", last.raw[7]);
+	con_hex2("SNS", "dseg=", (uint32_t)last.raw[10] << 8 | last.raw[11],
+	    "len=", (uint32_t)last.raw[32] << 8 | last.raw[33]);
+	con_hex2("SNS", "key=", last.raw[34 + 2] & 0xf,
+	    "asc=", (uint32_t)last.raw[34 + 12] << 8 | last.raw[34 + 13]);
+}
+
+/* Raw response UPIU, first 64 bytes as 16 big-endian dwords. */
+static void dump_raw(const char *tag)
+{
+	con_hex2(tag, "0=", gen32(last.raw + 0), "1=", gen32(last.raw + 4));
+	con_hex2(tag, "2=", gen32(last.raw + 8), "3=", gen32(last.raw + 12));
+	con_hex2(tag, "4=", gen32(last.raw + 16), "5=", gen32(last.raw + 20));
+	con_hex2(tag, "6=", gen32(last.raw + 24), "7=", gen32(last.raw + 28));
+	con_hex2(tag, "8=", gen32(last.raw + 32), "9=", gen32(last.raw + 36));
+	con_hex2(tag, "a=", gen32(last.raw + 40), "b=", gen32(last.raw + 44));
+	con_hex2(tag, "c=", gen32(last.raw + 48), "d=", gen32(last.raw + 52));
+	con_hex2(tag, "e=", gen32(last.raw + 56), "f=", gen32(last.raw + 60));
+}
+
 static uint64_t ticks(void)
 {
 	uint64_t t;
@@ -122,17 +163,37 @@ static uint32_t scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *bu
 	while (ufs_rd(REG_UTRLDBR) & 1) {
 		if (ticks() - start > 19200000) {	/* 1 s */
 			ufs_wr(REG_UTRLCLR, ~1u);	/* clear slot 0 (write 0 to the bit) */
+			last.rc = 1;
+			last.ocs = last.resp = last.status = 0;
+			for (int i = 0; i < 64; i++)
+				last.raw[i] = 0;
+			*ocs_out = 0;
+			*status_out = 0;
 			return 1;			/* timeout */
 		}
 	}
 	__asm__ volatile("dsb sy" ::: "memory");
-	*ocs_out = utrl[0].dw2 & 0xff;
-	*status_out = ucd.resp[7];		/* SCSI status in the response UPIU */
-	if (*ocs_out)
+	last.ocs = utrl[0].dw2 & 0xff;
+	last.resp = ucd.resp[6];		/* UPIU response, 0 = success */
+	last.status = ucd.resp[7];		/* SCSI status, 0 = good */
+	for (int i = 0; i < 64; i++)
+		last.raw[i] = ucd.resp[i];
+	*ocs_out = last.ocs;
+	*status_out = last.status;
+	if (last.ocs) {
+		last.rc = 2;
 		return 2;
-	if (ucd.resp[0] != 0x21)		/* RESPONSE UPIU */
+	}
+	if (ucd.resp[0] != 0x21) {		/* RESPONSE UPIU */
+		last.rc = 3;
 		return 3;
-	return *status_out ? 4 : 0;
+	}
+	if (last.resp || last.status) {		/* target failure / CHECK CONDITION */
+		last.rc = 4;
+		return 4;
+	}
+	last.rc = 0;
+	return 0;
 }
 
 static uint32_t read_blocks(uint32_t lba, uint32_t count, void *buf)
@@ -198,7 +259,10 @@ void test_ufs(void)
 	uint32_t cap = ufs_rd(REG_CAP), hcs = ufs_rd(REG_HCS), hce = ufs_rd(REG_HCE);
 	con_hex2("UFS", "ver=", ufs_rd(REG_VER), "cap=", cap);
 	con_hex2("UFS", "hce=", hce, "hcs=", hcs);
-	con_hex2("UFS", "is=", ufs_rd(REG_IS), "rsr=", ufs_rd(REG_UTRLRSR));
+	/* Real UFSHCI (JESD223) offsets, for comparison with the ones above. */
+	con_hex2("UFS", "hcs28=", ufs_rd(0x28), "hce2c=", ufs_rd(0x2c));
+	con_hex2("UFS", "r30=", ufs_rd(0x30), "r34=", ufs_rd(0x34));
+	con_hex2("UFS", "ie=", ufs_rd(0x24), "is=", ufs_rd(REG_IS));
 	con_hex2("UFS", "utrlba=", ufs_rd(REG_UTRLBA), "hi=", ufs_rd(REG_UTRLBAU));
 	con_hex2("UFS", "dbr=", ufs_rd(REG_UTRLDBR), "nutrs=", (cap & 0x1f) + 1);
 
@@ -230,37 +294,63 @@ void test_ufs(void)
 
 	uint32_t ocs = 0, st = 0, rc;
 	static const uint8_t tur[6] = { 0x00 };
-	/* A first command may report a unit attention; retry a few times. */
-	for (int i = 0; i < 3; i++) {
-		rc = scsi(0, tur, sizeof(tur), 0, 0, &ocs, &st);
-		con_hex2("UFS TUR", "rc=", rc, "ocs/st=", ocs << 8 | st);
-		if (!rc)
-			break;
-	}
+
+	/* TUR: the simplest command. Any status here is not about the CDB data. */
+	rc = scsi(0, tur, sizeof(tur), 0, 0, &ocs, &st);
+	con_hex2("TUR#1", "rc=", rc, "ocs/st=", ocs << 8 | st);
+	dump_last("TUR");
+	dump_raw("TUR");
+
+	/* REQUEST SENSE(6), 18 bytes, to see what the device is complaining about. */
+	static const uint8_t rqs[6] = { 0x03, 0, 0, 0, 18, 0 };
+	rc = scsi(0, rqs, sizeof(rqs), data, 18, &ocs, &st);
+	con_hex2("RQSNS", "rc=", rc, "ocs/st=", ocs << 8 | st);
+	con_hex2("RQD", "a=", gen32(data), "b=", gen32(data + 4));
+	con_hex2("RQD", "c=", gen32(data + 8), "d=", gen32(data + 12));
+	con_hex2("RQD", "e=", gen32(data + 16), "len=", 18);
+
+	/* A second TUR after the sense read: is it a one-shot unit attention? */
+	rc = scsi(0, tur, sizeof(tur), 0, 0, &ocs, &st);
+	con_hex2("TUR#2", "rc=", rc, "ocs/st=", ocs << 8 | st);
+	dump_last("TUR2");
 
 	static const uint8_t cap10[10] = { 0x25 };	/* READ CAPACITY(10) */
 	rc = scsi(0, cap10, sizeof(cap10), data, 8, &ocs, &st);
-	con_hex2("UFS CAP", "rc=", rc, "ocs/st=", ocs << 8 | st);
+	con_hex2("RDCAP", "rc=", rc, "ocs/st=", ocs << 8 | st);
 	if (!rc)
-		con_hex2("UFS LUN0", "lastlba=", be32(data), "blk=", be32(data + 4));
+		con_hex2("RDCAP", "lastlba=", be32(data), "blk=", be32(data + 4));
 
 	/* READ(10) LBA 0, 2 blocks: protective MBR and the GPT header. */
 	static const uint8_t rd10[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 2, 0 };
 	rc = scsi(0, rd10, sizeof(rd10), data, 2 * BLOCK, &ocs, &st);
-	con_hex2("UFS READ", "rc=", rc, "ocs/st=", ocs << 8 | st);
-	if (rc)
-		return;
-	con_hex2("UFS MBR", "sig=", data[510] | data[511] << 8, "type=", data[450]);
-	const uint8_t *gpt = data + BLOCK;
-	char sig[9];
-	for (int i = 0; i < 8; i++)
-		sig[i] = (gpt[i] >= 32 && gpt[i] < 127) ? gpt[i] : '.';
-	sig[8] = 0;
-	con_str("UFS GPT", sig);
-	uint32_t nent = gpt[80] | gpt[81] << 8 | gpt[82] << 16, esz = gpt[84] | gpt[85] << 8;
-	uint32_t elba = gpt[72] | gpt[73] << 8;
-	con_hex2("UFS GPT", "entries=", nent, "lba=", elba);
-	if (esz != 128 || nent > 128)
-		return;
-	list_partitions(elba, nent);
+	con_hex2("READ", "rc=", rc, "ocs/st=", ocs << 8 | st);
+	if (rc) {
+		dump_last("READ");
+	} else {
+		con_hex2("MBR", "sig=", data[510] | data[511] << 8, "type=", data[450]);
+		const uint8_t *gpt = data + BLOCK;
+		char sig[9];
+		for (int i = 0; i < 8; i++)
+			sig[i] = (gpt[i] >= 32 && gpt[i] < 127) ? gpt[i] : '.';
+		sig[8] = 0;
+		con_str("GPT", sig);
+		uint32_t nent = gpt[80] | gpt[81] << 8 | gpt[82] << 16, esz = gpt[84] | gpt[85] << 8;
+		uint32_t elba = gpt[72] | gpt[73] << 8;
+		con_hex2("GPT", "entries=", nent, "lba=", elba);
+		if (esz == 128 && nent <= 128)
+			list_partitions(elba, nent);
+	}
+
+	/* REPORT LUNS: which LUNs does the device expose? */
+	static const uint8_t rl[10] = { 0xa0, 0, 0, 0, 0, 0, 0, 0x10, 0x00, 0 };
+	rc = scsi(0, rl, sizeof(rl), data, 4096, &ocs, &st);
+	con_hex2("RPTLUN", "rc=", rc, "ocs/st=", ocs << 8 | st);
+	if (!rc)
+		con_hex2("RPTLUN", "len=", gen32(data), "l0=", data[8] | data[9] << 8);
+
+	/* TUR on the other LUNs: one line each, status only. */
+	for (uint32_t l = 1; l < 6; l++) {
+		rc = scsi(l, tur, sizeof(tur), 0, 0, &ocs, &st);
+		con_hex2("LUN", "n=", l, "rc/st=", rc << 8 | st);
+	}
 }
