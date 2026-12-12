@@ -250,7 +250,8 @@ static uint32_t query_flag(uint8_t opcode, uint8_t idn, uint32_t *value)
 	upiu[0] = 0x16;				/* transaction type: QUERY REQUEST */
 	upiu[2] = 0;				/* device management: LUN 0 */
 	upiu[3] = next_tag();
-	upiu[6] = opcode == 0x05 ? 0x01 : 0x81;	/* standard read / write request */
+	/* dword_1 is big-endian: UPIU_HEADER_DWORD(0, func, 0, 0) -> func at byte 5. */
+	upiu[5] = opcode == 0x05 ? 0x01 : 0x81;	/* standard read / write request */
 	upiu[12] = opcode;
 	upiu[13] = idn;
 

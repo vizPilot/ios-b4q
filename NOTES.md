@@ -579,16 +579,25 @@ UFS diagnosis: the device is not initialized (2026-12-11/12):
   SENSE returns `70 00 00 ...` (key 0, ASC 0) once a kernel has initialized
   the link; READ CAPACITY(10) = last LBA 62,305,279, 4096-byte blocks;
   READ(10) LBA 1 = `EFI PART`. The device/LUN/read path is healthy.
-- `shim/ufs.c` now issues READ FLAG, SET FLAG, then polls before its first
-  TUR. The 32-byte query UPIU uses `dword_1` byte 2 (offset 6) = 0x01 read /
-  0x81 write, and the query struct at byte 12 (opcode 12, idn 13). It logs
-  `INIT read/set/poll` lines.
+- `shim/ufs.c` and `sweet_ufs.c` issue READ FLAG, SET FLAG, then poll
+  before their first SCSI command. The 32-byte query UPIU puts the query
+  function in `dword_1` bits 23..16, i.e. **byte 5** of the UPIU
+  (`UPIU_HEADER_DWORD(0, func, 0, 0)`; big-endian), and the query struct at
+  byte 12 (opcode 12, idn 13). They log `INIT read/set/poll` lines.
+- The first `INIT` attempt failed: that build wrote the query function at byte 6
+  instead of 5, so the device rejected the query and the shim printed
+  `UFS device init failed: stop` on hardware. Byte 5 is confirmed from Linux's
+  `ufshcd_prepare_utp_query_req_upiu()` (`UPIU_HEADER_DWORD(0, query_func,
+  0, 0)` with `UPIU_HEADER_DWORD(byte3, byte2, byte1, byte0)`, big-endian) and
+  the rebuilt object stores it at `[sp,#21]`, i.e. UPIU byte 5. No photo of
+  the failed screen was captured, so the rejection code in the dumped
+  response UPIU is unknown.
 
 Diagnostic image for the next flash (`shim/out/shim-boot.img`, no payload):
 606,224 bytes, SHA256
-`4eb1430d900f6f09e4621882870189c706ef7faddfaa308b1043e5d9e1dd859c`;
+`ac49dc553a37e5cfb7a79d60df67b03c8c90d1daf5883e6ab173042e496446cb`;
 kernel `Image` 184,320 B, SHA256
-`7d5354a3d34c8d265732b21a64bf6b0096dd776e8e613bbb53377f2e92ec3d7b`;
+`e5b95bbf537b06294b7031f411a25bcf830ed67244ea30ef6435f6883fac27e0`;
 DTB 410,493 B, boot header v2, `SEANDROIDENFORCE` footer, console scale 2.
 It prints the HCS/HCE/register words and the `INIT` handshake, then TUR#1
 raw UPIU/sense, REQUEST SENSE(6), TUR#2, READ CAPACITY, READ(10) LBA 0-1,
@@ -597,17 +606,19 @@ for 3 minutes and then resets (boot loop until recovery is booted).
 
 Next, in order:
 
-1. Flash the new diagnostic shim and photograph it. Expected: `INIT read`
-   reports flag 1 (the device is still initializing), `set rc=0`, and `poll`
-   returns a small `n` with flag 0; TUR#1, READ CAPACITY and READ(10) then
-   return `rc=0`, and the GPT signature `EFI PART` appears. If the poll runs
-   out with flag still 1, the device did not finish init and the next
-   hypothesis is a UIC/link-state difference left by ABL.
-2. Port the same sequence into `sweet_ufs_init()`/`ufs_scsi()`, add sense
-   parsing (bytes 6/7, data segment length 10..11, sense length 32..33,
-   sense 34..51) and one REQUEST SENSE/retry before `EIO`; keep HCS/HCE at
-   0x30/0x34. Rebuild via CI, repack the payload, flash, and expect the next
-   early-XNU stop or a "no root device" stop.
+1. Flash the rebuilt diagnostic shim (UPIU byte 5) and photograph it.
+   Expected: `INIT read` reports flag 1 (the device is still initializing),
+   `set rc=0`, and `poll` returns a small `n` with flag 0; TUR#1, READ
+   CAPACITY and READ(10) then return `rc=0`, and the GPT signature `EFI PART`
+   appears. If the poll runs out with flag still 1, the device did not finish
+   init and the next hypothesis is a UIC/link-state difference left by ABL.
+2. Patch 0084 already ports the same sequence into `sweet_ufs_init()`: the
+   `fDeviceInit` handshake before the first TUR, sense parsing (bytes 6/7,
+   data segment length 10..11, sense length 32..33, sense 34..51) and one
+   REQUEST SENSE/retry before `EIO`; HCS/HCE stay at 0x30/0x34. Commit
+   `c6f0aee` had the byte-6 bug; the corrected 0084 is in the next commit.
+   Once the shim confirms the handshake, rebuild via CI, repack the payload,
+   flash, and expect the next early-XNU stop or a "no root device" stop.
 3. Install the iOS root into `userdata` and debug iOS.
 4. Port b4q SPMI/PMIC GPIO keys (PM8350 GPIO 6 vol-up, PMK8350 PON pwr/resin)
    and MAX77705 charger.
