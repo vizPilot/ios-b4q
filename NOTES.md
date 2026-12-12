@@ -11,15 +11,16 @@ useful for the generic parts but its board constants do not apply here.
 
 What **has** been verified in this workspace:
 
-- All **83** XNU patches apply in order to a clean `xnu-8796.141.3` checkout
+- All **84** XNU patches apply in order to a clean `xnu-8796.141.3` checkout
   (macOS 13.5 / iOS 16-generation drop), after the libpthread, BearSSL and HFS
   staging scripts. `git apply --check` is clean; no rejected hunks. Patch 0082
   was also checked by compiling its new b4q block standalone with
   `aarch64-linux-gnu-gcc -Wall -Wextra -fsyntax-only` (a stub harness; not a
   kernel build). Patch 0083 was checked with `patch -p1 --dry-run` against the
-  post-0082 tree.
-- The boot shim cross-builds for b4q (`shim/out/Image`, 180,224 bytes,
-  `shim/out/shim-boot.img`, 602,128 bytes, ending in `SEANDROIDENFORCE`). The
+  post-0082 tree; patch 0084 with `git apply --check` against the post-0083
+  tree.
+- The boot shim cross-builds for b4q (`shim/out/Image`, 184,320 bytes,
+  `shim/out/shim-boot.img`, 606,224 bytes, ending in `SEANDROIDENFORCE`). The
   host framebuffer-console test builds.
 - `tools/mkodin-tar.sh` produces `shim/out/b4q-boot.tar` (604,160 bytes) with a
   single `boot.img` entry and an `.md5` file.
@@ -29,7 +30,7 @@ What **has** been verified in this workspace:
   `/proc/iomem` puts the high bank at 32 GiB, not 4 GiB).
 - `tools/extract-dtb.py` extracts the base FDT (410,493 bytes) from the stock
   Samsung `dtb.img`.
-- The repository validators pass under WSL (`tools/validate-repo.py`: 83
+- The repository validators pass under WSL (`tools/validate-repo.py`: 84
   patches, 16 Python tools, 8 shell scripts). `tools/check-exports.py` cannot
   run without a linked kernel + all-symbols dump, which requires the macOS CI
   build.
@@ -540,64 +541,73 @@ XNU on b4q, second payload (0083) and the UFS root panic (2026-12-09/10):
   `_IOFindBSDRoot + 0xd2c`. errno 5 is `EIO`, returned by `sweet_ufs_init()`.
 - The earlier shim-only probe photo (`D:\b4q\b4q-ios.jpg`) was OCR'd and does
   contain the UFS measurements: UFSHCI `ver=0x00000300`, `hce=1` and
-  `hcs=0x10f` (as read at the driver's 0x34/0x30 offsets), `is=0x400`,
-  `rsr=1`, ABL list base `0xff0b4000`, `dbr=0`, `nutrs=0x20`. The takeover
-  worked (`ours=0x80c5000`, `rsr=1`), then TUR x3, READ CAPACITY(10) and
-  READ(10) **all** returned `rc=4` with `ocs=0` and SCSI status `0x02`
+  `hcs=0x10f` (as read at 0x34/0x30), `is=0x400`, `rsr=1`, ABL list base
+  `0xff0b4000`, `dbr=0`, `nutrs=0x20`. The takeover worked
+  (`ours=0x80c5000`, `rsr=1`), then TUR x3, READ CAPACITY(10) and READ(10)
+  **all** returned `rc=4` with `ocs=0` and SCSI status `0x02`
   (CHECK CONDITION). `ocs=0` proves the controller, UTRL/DMA and doorbell
   path work; the rejection is at the SCSI/UPIU level, not DMA/IOMMU/highmem.
-  The XNU driver retries TUR three times and then reports `EIO`.
-- Still unknown at that point: the sense key/ASC and whether an explicit
-  REQUEST SENSE clears the condition.
 
-TWRP measurements without flashing (2026-12-10):
+UFS diagnosis: the device is not initialized (2026-12-11/12):
 
-- The b4q was in TWRP (`R5CT82LTBZF`, `product:twrp_b4q`), SELinux
-  permissive, kernel `5.10.168-android12-9-Flippity-`, `adb` working.
-  `/dev/sg3` maps to SCSI `0:0:0:0` (LUN 0); `sg4..sg8` are LUNs 1..5.
-  `/dev/ufs-bsg0` (char 241:3) also exists.
-- `tools/sgtest.c` is a static aarch64 SG_IO passthrough (read-only) built
-  with `aarch64-linux-gnu-gcc -static` and run from `/tmp`. On the device:
-  TUR succeeds; REQUEST SENSE(6) returns `70 00 00 40 06 01 cb 0a ...`
-  (sense key 0, ASC 0), so no unit attention is pending once a kernel has
-  initialized the link; READ CAPACITY(10) gives last LBA 62,305,279 with
-  4096-byte blocks (whole disk 498,442,240 x 512 B); READ(10) at LBA 1
-  returns `EFI PART`. The device, LUN 0, 4096-byte LBAs and the read path
-  are all healthy while TWRP runs.
-- The TWRP kernel clears the first-command condition itself, so this does
-  not reproduce the shim/XNU failure: both send their first UPIU right after
-  ABL with no sense handling, and XNU retries TUR three times but never reads
-  the sense data or sends REQUEST SENSE.
+- The diagnostic image (`shim/out/shim-boot.img`, empty ramdisk) was flashed
+  and its console photographed (`D:\b4q\b4q-ufs.jpg`; OCR bands in
+  `ocr_ufs.txt`). TUR#1: `rc=4`, `ocs/st=0x0002`, `rsp=1 st=2`,
+  `dseg=0x0014 len=0x0012`, `key=2 asc=0x0402`. REQUEST SENSE(6) returned
+  `70 00 02 00 00 00 00 0a 00 00 00 00 04 02 00 00 00 00` — the same
+  key 2 / ASC 0x04 / ASCQ 0x02. TUR#2, READ CAPACITY, READ(10), REPORT LUNS
+  and TUR on LUNs 1..5 all failed identically. So it is not a one-shot unit
+  attention and not specific to LUN 0 or to a CDB.
+- Sense 2/04/02 is NOT READY, INITIALIZING COMMAND REQUIRED: after ABL hands
+  over, the UFS device has not completed its own initialization and rejects
+  every SCSI command until the host performs the UFS device-init handshake.
+- Linux `ufshcd_complete_dev_init()` (`drivers/scsi/ufs/ufshcd.c`) sets the
+  `fDeviceInit` flag with a QUERY REQUEST (opcode 0x06 SET_FLAG, IDN 0x01),
+  then polls READ_FLAG (opcode 0x05, IDN 0x01) until the device clears it
+  (1500 ms timeout, 5-10 ms between polls). TWRP works because its 5.10
+  kernel ran exactly this sequence before any SCSI command.
+- The UFSHCI register offsets were right all along: HCS 0x30, HCE 0x34
+  (JESD223 / Linux 5.10 `ufshci.h`). Earlier notes claiming 0x28/0x2C were
+  wrong; 0x28 and 0x2C are not HCS/HCE and must not be used.
 - Response-UPIU layout confirmed from `include/uapi/scsi/scsi_bsg_ufs.h` and
   the 5.10 `drivers/scsi/ufs/ufs.h`: byte 6 = response, byte 7 = SCSI status;
   `struct utp_cmd_rsp` puts residual at 12..15, reserved at 16..31, sense
-  length at 32..33 and 18 sense bytes at 34..51. Linux copies sense only when
-  bytes 10..11 (data segment length) are nonzero. `shim/ufs.c` and
-  `sweet_ufs.c` both test `resp[6] || resp[7]`.
+  length at 32..33 and 18 sense bytes at 34..51. A QUERY response is UPIU
+  type 0x36 with the flag value in bytes 20..23.
+- TWRP measurements (2026-12-10) still stand: `/dev/sg3` = `0:0:0:0` (LUN 0),
+  `sg4..sg8` = LUNs 1..5, `/dev/ufs-bsg0` exists; TUR succeeds and REQUEST
+  SENSE returns `70 00 00 ...` (key 0, ASC 0) once a kernel has initialized
+  the link; READ CAPACITY(10) = last LBA 62,305,279, 4096-byte blocks;
+  READ(10) LBA 1 = `EFI PART`. The device/LUN/read path is healthy.
+- `shim/ufs.c` now issues READ FLAG, SET FLAG, then polls before its first
+  TUR. The 32-byte query UPIU uses `dword_1` byte 2 (offset 6) = 0x01 read /
+  0x81 write, and the query struct at byte 12 (opcode 12, idn 13). It logs
+  `INIT read/set/poll` lines.
 
 Diagnostic image for the next flash (`shim/out/shim-boot.img`, no payload):
-602,128 bytes, SHA256
-`c9917dac3ccc4bab19b60c9b01d4f7f0b8099c0bb6946514929cfd08425d70e4`,
-kernel 180,224 B, DTB 410,493 B, boot header v2, `SEANDROIDENFORCE` footer.
-Console scale is now 2 (about 81 rows). It prints the real 0x28/0x2c HCS/HCE
-and the 0x30/0x34 words, then for TUR#1 the raw first 64 bytes of the
-response UPIU plus response/status/data-segment/sense-length/key/ASC, then
-REQUEST SENSE(6) and its 18 data bytes, TUR#2, READ CAPACITY, READ(10) LBA
-0-1, GPT and partitions, REPORT LUNS and TUR on LUNs 1..5. It holds the
-screen for 3 minutes and then resets (boot loop until recovery is booted).
+606,224 bytes, SHA256
+`4eb1430d900f6f09e4621882870189c706ef7faddfaa308b1043e5d9e1dd859c`;
+kernel `Image` 184,320 B, SHA256
+`7d5354a3d34c8d265732b21a64bf6b0096dd776e8e613bbb53377f2e92ec3d7b`;
+DTB 410,493 B, boot header v2, `SEANDROIDENFORCE` footer, console scale 2.
+It prints the HCS/HCE/register words and the `INIT` handshake, then TUR#1
+raw UPIU/sense, REQUEST SENSE(6), TUR#2, READ CAPACITY, READ(10) LBA 0-1,
+GPT and partitions, REPORT LUNS and TUR on LUNs 1..5. It holds the screen
+for 3 minutes and then resets (boot loop until recovery is booted).
 
 Next, in order:
 
-1. Flash the diagnostic shim and photograph the screen. Read TUR#1: CHECK
-   CONDITION with sense key 6 (ASC 0x29/0x00) followed by a good TUR#2 means
-   a unit attention after ABL; a good TUR#1 means the condition was
-   transient. A key of 5 or 2 points at the UPIU/CDB/device state and the raw
-   words show the offending field.
-2. Fix `sweet_ufs_init()`/`ufs_scsi()` accordingly: on response/status, read
-   the sense at 34..51 and the data segment length at 10..11, acknowledge the
-   condition (REQUEST SENSE once) and retry the command before returning EIO.
-   Also correct `REG_HCS`/`REG_HCE` to 0x28/0x2C. Then reflash the payload and
-   expect the next early-XNU stop or a "no root device" stop.
+1. Flash the new diagnostic shim and photograph it. Expected: `INIT read`
+   reports flag 1 (the device is still initializing), `set rc=0`, and `poll`
+   returns a small `n` with flag 0; TUR#1, READ CAPACITY and READ(10) then
+   return `rc=0`, and the GPT signature `EFI PART` appears. If the poll runs
+   out with flag still 1, the device did not finish init and the next
+   hypothesis is a UIC/link-state difference left by ABL.
+2. Port the same sequence into `sweet_ufs_init()`/`ufs_scsi()`, add sense
+   parsing (bytes 6/7, data segment length 10..11, sense length 32..33,
+   sense 34..51) and one REQUEST SENSE/retry before `EIO`; keep HCS/HCE at
+   0x30/0x34. Rebuild via CI, repack the payload, flash, and expect the next
+   early-XNU stop or a "no root device" stop.
 3. Install the iOS root into `userdata` and debug iOS.
 4. Port b4q SPMI/PMIC GPIO keys (PM8350 GPIO 6 vol-up, PMK8350 PON pwr/resin)
    and MAX77705 charger.

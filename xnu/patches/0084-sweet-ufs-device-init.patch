@@ -1,0 +1,198 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 38d0582..744ad79 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -143,11 +143,12 @@ dma_clean(uint32_t off, uint32_t len)
+ }
+ 
+ /*
+- * One SCSI command in slot 0, data (if any) to/from the bounce buffer
+- * (to the device when write is set). Returns 0 or an errno.
++ * Submit the UPIU already built in ucd->cmd (upiu_len bytes) in slot 0, with
++ * len data bytes to/from the bounce buffer (to the device when write is set).
++ * Returns 0 or an errno. opcode is only used in the failure message.
+  */
+ static int
+-ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
++ufs_submit(uint8_t opcode, unsigned upiu_len, uint32_t len, bool write)
+ {
+ 	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
+ 	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
+@@ -155,17 +156,6 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 
+ 	assert(len <= BOUNCE_SIZE);
+ 	bzero(utrd, sizeof(*utrd));
+-	bzero(ucd, sizeof(*ucd));
+-
+-	ucd->cmd[0] = 0x01;                     /* COMMAND UPIU */
+-	ucd->cmd[1] = len ? (write ? 0x20 : 0x40) : 0x00;      /* W: data out, R: data in */
+-	ucd->cmd[2] = su.lun;
+-	ucd->cmd[3] = ++su.tag;
+-	ucd->cmd[12] = (uint8_t)(len >> 24);
+-	ucd->cmd[13] = (uint8_t)(len >> 16);
+-	ucd->cmd[14] = (uint8_t)(len >> 8);
+-	ucd->cmd[15] = (uint8_t)len;
+-	memcpy(&ucd->cmd[16], cdb, cdb_len);
+ 
+ 	/* DD: 1 = memory to device, 2 = device to memory. */
+ 	utrd->dw0 = (1u << 28) | ((len ? (write ? 1u : 2u) : 0u) << 25) | (1u << 24);
+@@ -186,7 +176,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 
+ 	if (su.cache) {
+ 		dma_clean(DMA_UTRL, sizeof(*utrd));
+-		dma_clean(DMA_UCD, 16 + cdb_len);
++		dma_clean(DMA_UCD, upiu_len);
+ 		dma_sync(DMA_UCD + offsetof(struct ucd, resp), sizeof(ucd->resp));
+ 		if (len) {
+ 			dma_clean(DMA_UCD + offsetof(struct ucd, prdt),
+@@ -221,7 +211,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 		uint64_t now = mach_absolute_time();
+ 		if (now > deadline) {
+ 			ufs_wr(REG_UTRLCLR, ~1u);
+-			printf("SWEET UFS: command 0x%02x timed out\n", cdb[0]);
++			printf("SWEET UFS: command 0x%02x timed out\n", opcode);
+ 			return ETIMEDOUT;
+ 		}
+ 		if (sleepable && now >= spin_until) {
+@@ -249,14 +239,128 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	}
+ 
+ 	uint32_t ocs = utrd->dw2 & 0xff;
+-	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[6] || ucd->resp[7]) {
++	if (ocs || (ucd->resp[0] != 0x21 && ucd->resp[0] != 0x36) ||
++	    ucd->resp[6] || ucd->resp[7]) {
+ 		printf("SWEET UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
+-		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
++		    opcode, ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
++		if (ucd->resp[0] == 0x21 && ucd->resp[7] == 0x02) {
++			/* CHECK CONDITION: sense length at 32, sense data at 34. */
++			printf("SWEET UFS: sense len 0x%x dseg 0x%x key 0x%x asc 0x%02x%02x\n",
++			    ucd->resp[32] << 8 | ucd->resp[33],
++			    ucd->resp[10] << 8 | ucd->resp[11],
++			    ucd->resp[36] & 0xf, ucd->resp[46], ucd->resp[47]);
++		}
+ 		return EIO;
+ 	}
+ 	return 0;
+ }
+ 
++/* Build one SCSI COMMAND UPIU in the command descriptor. */
++static void
++ufs_fill_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
++{
++	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
++
++	bzero(ucd, sizeof(*ucd));
++	ucd->cmd[0] = 0x01;                     /* COMMAND UPIU */
++	ucd->cmd[1] = len ? (write ? 0x20 : 0x40) : 0x00;      /* W: data out, R: data in */
++	ucd->cmd[2] = su.lun;
++	ucd->cmd[3] = ++su.tag;
++	ucd->cmd[12] = (uint8_t)(len >> 24);
++	ucd->cmd[13] = (uint8_t)(len >> 16);
++	ucd->cmd[14] = (uint8_t)(len >> 8);
++	ucd->cmd[15] = (uint8_t)len;
++	memcpy(&ucd->cmd[16], cdb, cdb_len);
++}
++
++/*
++ * One SCSI command in slot 0, data (if any) to/from the bounce buffer
++ * (to the device when write is set). A CHECK CONDITION is acknowledged with
++ * REQUEST SENSE(6) and the command is retried once (reads and no-data only).
++ * Returns 0 or an errno.
++ */
++static int
++ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
++{
++	static const uint8_t rqs[6] = { 0x03, 0, 0, 0, 18, 0 };  /* REQUEST SENSE(6) */
++	int error;
++
++	for (unsigned attempt = 0; ; attempt++) {
++		ufs_fill_scsi(cdb, cdb_len, len, write);
++		error = ufs_submit(cdb[0], 16 + cdb_len, len, write);
++		if (error != EIO || write || attempt > 0) {
++			return error;
++		}
++		ufs_fill_scsi(rqs, sizeof(rqs), 18, false);
++		(void)ufs_submit(rqs[0], 16 + sizeof(rqs), 18, false);
++	}
++}
++
++/*
++ * QUERY REQUEST UPIU (no data): opcode 0x05 reads a flag into *value, 0x06
++ * sets it. The device rejects every SCSI command with CHECK CONDITION, sense
++ * 2/04/02 (NOT READY, INITIALIZING COMMAND REQUIRED) until fDeviceInit
++ * (idn 1) is set and cleared, exactly as Linux ufshcd_complete_dev_init().
++ */
++static int
++ufs_query_flag(uint8_t opcode, uint8_t idn, uint32_t *value)
++{
++	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
++	int error;
++
++	bzero(ucd, sizeof(*ucd));
++	ucd->cmd[0] = 0x16;                     /* QUERY REQUEST UPIU */
++	ucd->cmd[2] = 0;                        /* device management: LUN 0 */
++	ucd->cmd[3] = ++su.tag;
++	ucd->cmd[6] = (opcode == 0x05) ? 0x01 : 0x81;   /* standard read/write */
++	ucd->cmd[12] = opcode;
++	ucd->cmd[13] = idn;
++
++	error = ufs_submit(0x16, 32, 0, false);
++	if (error) {
++		return error;
++	}
++	if (value) {
++		*value = (uint32_t)ucd->resp[20] << 24 | (uint32_t)ucd->resp[21] << 16 |
++		    (uint32_t)ucd->resp[22] << 8 | ucd->resp[23];
++	}
++	return 0;
++}
++
++/*
++ * Device initialization: set fDeviceInit and poll until the device clears it
++ * (Linux waits up to 1500 ms, 5-10 ms between polls). Returns 0 once ready.
++ */
++static int
++ufs_device_init(void)
++{
++	uint32_t flag = 1;
++	int error;
++	unsigned polls;
++
++	error = ufs_query_flag(0x05, 0x01, &flag);      /* READ FLAG fDeviceInit */
++	printf("SWEET UFS: fDeviceInit read: errno %d, flag %u\n", error, flag);
++	error = ufs_query_flag(0x06, 0x01, NULL);       /* SET FLAG fDeviceInit */
++	if (error) {
++		printf("SWEET UFS: fDeviceInit set failed: %d\n", error);
++		return error;
++	}
++	for (polls = 0; polls < 300; polls++) {
++		error = ufs_query_flag(0x05, 0x01, &flag);
++		if (error) {
++			printf("SWEET UFS: fDeviceInit poll failed: %d\n", error);
++			return error;
++		}
++		if (!flag) {
++			printf("SWEET UFS: fDeviceInit cleared after %u polls\n", polls + 1);
++			return 0;
++		}
++		delay(5000);                    /* 5 ms */
++	}
++	printf("SWEET UFS: fDeviceInit not cleared (flag %u)\n", flag);
++	return ETIMEDOUT;
++}
++
+ /* READ(10) of count device blocks at lba into the bounce buffer. */
+ static int
+ ufs_read_blocks(uint64_t lba, uint32_t count)
+@@ -624,6 +728,10 @@ sweet_ufs_init(void)
+ 
+ 	lck_mtx_lock(&sweet_ufs_lock);
+ 	error = ufs_take_over_host();
++	if (!error) {
++		/* The device itself is not ready until fDeviceInit is cleared. */
++		error = ufs_device_init();
++	}
+ 	if (!error) {
+ 		static const uint8_t tur[6] = { 0x00 };
+ 		/* The first command after the bootloader may report a unit attention. */

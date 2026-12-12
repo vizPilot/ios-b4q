@@ -108,6 +108,14 @@ static uint64_t ticks(void)
 	return t;
 }
 
+/* The b4q arch timer runs at 19.2 MHz (the timeout above assumes it too). */
+static void delay_ms(uint32_t ms)
+{
+	uint64_t start = ticks();
+	while (ticks() - start < (uint64_t)ms * 19200)
+		;
+}
+
 static void zero(void *p, unsigned n)
 {
 	volatile uint8_t *b = p;
@@ -120,31 +128,30 @@ static uint32_t be32(const uint8_t *p)
 	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
 
-/*
- * Issue one SCSI command (read direction or no data) in slot 0.
- * Returns 0 on success, otherwise a code describing the failure stage.
- */
-static uint32_t scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *buf, uint32_t len,
-    uint32_t *ocs_out, uint32_t *status_out)
+static uint8_t next_tag(void)
 {
 	static uint8_t tag;
+	return ++tag;
+}
+
+/*
+ * Put one UPIU in transfer slot 0, ring the doorbell and wait for the host to
+ * consume it and update the OCS. The MMU is off, so all memory is Device
+ * memory: the controller's writes to utrl[] and ucd.resp[] are visible without
+ * cache maintenance. Returns 0 if the command completed (which may still be a
+ * SCSI CHECK CONDITION), 1 on timeout, 2 on a controller error, 3 if the
+ * response is not a UPIU. The response UPIU is kept in last.raw.
+ */
+static uint32_t run_slot0(uint32_t dw0, const uint8_t *upiu, unsigned upiu_len,
+    void *buf, uint32_t len)
+{
 	zero(&utrl[0], sizeof(utrl[0]));
 	zero(&ucd, sizeof(ucd));
-
-	/* Command UPIU: header (12 bytes), expected length, CDB. */
-	ucd.cmd[0] = 0x01;			/* transaction type: COMMAND */
-	ucd.cmd[1] = len ? 0x40 : 0x00;		/* flags: R (data in) */
-	ucd.cmd[2] = lun;
-	ucd.cmd[3] = ++tag;
-	ucd.cmd[12] = len >> 24;
-	ucd.cmd[13] = len >> 16;
-	ucd.cmd[14] = len >> 8;
-	ucd.cmd[15] = len;
-	for (unsigned i = 0; i < cdb_len; i++)
-		ucd.cmd[16 + i] = cdb[i];
+	for (unsigned i = 0; i < upiu_len; i++)
+		ucd.cmd[i] = upiu[i];
 
 	uintptr_t ucd_pa = (uintptr_t)&ucd;
-	utrl[0].dw0 = (1u << 28) | ((len ? 2u : 0u) << 25) | (1u << 24);	/* UFS storage, dev->host */
+	utrl[0].dw0 = dw0;
 	utrl[0].dw2 = 0x0f;			/* OCS: invalid until the host updates it */
 	utrl[0].ucdba = (uint32_t)ucd_pa;
 	utrl[0].ucdbau = (uint32_t)(ucd_pa >> 32);
@@ -160,39 +167,102 @@ static uint32_t scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *bu
 
 	ufs_wr(REG_UTRLDBR, 1);
 	uint64_t start = ticks();
-	while (ufs_rd(REG_UTRLDBR) & 1) {
+	uint32_t ocs;
+	for (;;) {
+		ocs = *(volatile uint32_t *)&utrl[0].dw2 & 0xf;
+		/* The doorbell clears when the request is fetched; the OCS is the
+		 * completion. Wait for both so a slow response is not missed. */
+		if (!(ufs_rd(REG_UTRLDBR) & 1) && ocs != 0x0f)
+			break;
 		if (ticks() - start > 19200000) {	/* 1 s */
 			ufs_wr(REG_UTRLCLR, ~1u);	/* clear slot 0 (write 0 to the bit) */
 			last.rc = 1;
 			last.ocs = last.resp = last.status = 0;
 			for (int i = 0; i < 64; i++)
 				last.raw[i] = 0;
-			*ocs_out = 0;
-			*status_out = 0;
-			return 1;			/* timeout */
+			return 1;
 		}
 	}
 	__asm__ volatile("dsb sy" ::: "memory");
-	last.ocs = utrl[0].dw2 & 0xff;
+	last.ocs = ocs;
 	last.resp = ucd.resp[6];		/* UPIU response, 0 = success */
 	last.status = ucd.resp[7];		/* SCSI status, 0 = good */
 	for (int i = 0; i < 64; i++)
 		last.raw[i] = ucd.resp[i];
-	*ocs_out = last.ocs;
-	*status_out = last.status;
-	if (last.ocs) {
+	if (ocs) {
 		last.rc = 2;
 		return 2;
 	}
-	if (ucd.resp[0] != 0x21) {		/* RESPONSE UPIU */
+	if (ucd.resp[0] != 0x21 && ucd.resp[0] != 0x36) {	/* COMMAND / QUERY response */
 		last.rc = 3;
 		return 3;
 	}
+	last.rc = 0;
+	return 0;
+}
+
+/*
+ * Issue one SCSI command (read direction or no data) in slot 0.
+ * Returns 0 on success, otherwise a code describing the failure stage.
+ */
+static uint32_t scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *buf, uint32_t len,
+    uint32_t *ocs_out, uint32_t *status_out)
+{
+	uint8_t upiu[64];
+
+	zero(upiu, sizeof(upiu));
+	/* Command UPIU: header (12 bytes), expected length, CDB. */
+	upiu[0] = 0x01;				/* transaction type: COMMAND */
+	upiu[1] = len ? 0x40 : 0x00;		/* flags: R (data in) */
+	upiu[2] = lun;
+	upiu[3] = next_tag();
+	upiu[12] = len >> 24;
+	upiu[13] = len >> 16;
+	upiu[14] = len >> 8;
+	upiu[15] = len;
+	for (unsigned i = 0; i < cdb_len; i++)
+		upiu[16 + i] = cdb[i];
+
+	uint32_t rc = run_slot0((1u << 28) | ((len ? 2u : 0u) << 25) | (1u << 24),
+	    upiu, 16 + cdb_len, buf, len);	/* UFS storage, dev->host */
+	*ocs_out = last.ocs;
+	*status_out = last.status;
+	if (rc)
+		return rc;
 	if (last.resp || last.status) {		/* target failure / CHECK CONDITION */
 		last.rc = 4;
 		return 4;
 	}
-	last.rc = 0;
+	return 0;
+}
+
+/*
+ * QUERY REQUEST UPIU (device management, no data): opcode 0x05 reads a flag
+ * into *value, 0x06 sets it. Linux's ufshcd_complete_dev_init() sets
+ * fDeviceInit (idn 1) and polls until the device clears it; until then every
+ * SCSI command returns NOT READY / INITIALIZING COMMAND REQUIRED (2/04/02).
+ */
+static uint32_t query_flag(uint8_t opcode, uint8_t idn, uint32_t *value)
+{
+	uint8_t upiu[32];
+
+	zero(upiu, sizeof(upiu));
+	upiu[0] = 0x16;				/* transaction type: QUERY REQUEST */
+	upiu[2] = 0;				/* device management: LUN 0 */
+	upiu[3] = next_tag();
+	upiu[6] = opcode == 0x05 ? 0x01 : 0x81;	/* standard read / write request */
+	upiu[12] = opcode;
+	upiu[13] = idn;
+
+	uint32_t rc = run_slot0((1u << 28) | (1u << 24), upiu, sizeof(upiu), 0, 0);
+	if (rc)
+		return rc;
+	if (last.raw[0] != 0x36 || last.resp || last.status) {
+		last.rc = 4;
+		return 4;
+	}
+	if (value)
+		*value = gen32(last.raw + 20);
 	return 0;
 }
 
@@ -295,11 +365,36 @@ void test_ufs(void)
 	uint32_t ocs = 0, st = 0, rc;
 	static const uint8_t tur[6] = { 0x00 };
 
+	/*
+	 * The bootloader leaves the device uninitialized: every command is
+	 * answered with CHECK CONDITION, sense 2/04/02 (NOT READY, INITIALIZING
+	 * COMMAND REQUIRED) until the host sets fDeviceInit (flag 1) and waits
+	 * for the device to clear it, exactly like Linux ufshcd_probe_hba().
+	 */
+	uint32_t flag = 0xffffffff;
+	rc = query_flag(0x05, 0x01, &flag);	/* READ FLAG fDeviceInit */
+	con_hex2("INIT", "read rc=", rc, "flag=", flag);
+	uint32_t qrc = query_flag(0x06, 0x01, 0);	/* SET FLAG fDeviceInit */
+	con_hex2("INIT", "set rc=", qrc, "x=", 0);
+	uint32_t polls = 0;
+	for (polls = 0; !qrc && polls < 300; polls++) {
+		flag = 1;
+		qrc = query_flag(0x05, 0x01, &flag);
+		if (!qrc && !(flag & 1))
+			break;
+		delay_ms(5);
+	}
+	con_hex2("INIT", "poll rc=", qrc, "n=", polls);
+	if (qrc) {
+		dump_raw("INIT");
+		con_str("UFS", "device init failed: stop");
+		return;
+	}
+
 	/* TUR: the simplest command. Any status here is not about the CDB data. */
 	rc = scsi(0, tur, sizeof(tur), 0, 0, &ocs, &st);
 	con_hex2("TUR#1", "rc=", rc, "ocs/st=", ocs << 8 | st);
 	dump_last("TUR");
-	dump_raw("TUR");
 
 	/* REQUEST SENSE(6), 18 bytes, to see what the device is complaining about. */
 	static const uint8_t rqs[6] = { 0x03, 0, 0, 0, 18, 0 };
