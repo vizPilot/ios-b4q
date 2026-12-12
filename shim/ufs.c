@@ -367,25 +367,36 @@ void test_ufs(void)
 	static const uint8_t tur[6] = { 0x00 };
 
 	/*
-	 * The bootloader leaves the device uninitialized: every command is
-	 * answered with CHECK CONDITION, sense 2/04/02 (NOT READY, INITIALIZING
-	 * COMMAND REQUIRED) until the host sets fDeviceInit (flag 1) and waits
-	 * for the device to clear it, exactly like Linux ufshcd_probe_hba().
+	 * A device that is not yet initialized answers with CHECK CONDITION,
+	 * sense 2/04/02 (NOT READY, INITIALIZING COMMAND REQUIRED) until the
+	 * host sets fDeviceInit (flag 1) and waits for it to clear, like Linux
+	 * ufshcd_probe_hba(). But a warm reboot can leave it initialized
+	 * already (flag 0); in that state b4q rejects SET_FLAG with response
+	 * 0xFF (QUERY_RESULT_GENERAL_FAILURE), so only set when flag is 1.
 	 */
 	uint32_t flag = 0xffffffff;
 	rc = query_flag(0x05, 0x01, &flag);	/* READ FLAG fDeviceInit */
 	con_hex2("INIT", "read rc=", rc, "flag=", flag);
-	uint32_t qrc = query_flag(0x06, 0x01, 0);	/* SET FLAG fDeviceInit */
-	con_hex2("INIT", "set rc=", qrc, "x=", 0);
-	uint32_t polls = 0;
-	for (polls = 0; !qrc && polls < 300; polls++) {
-		flag = 1;
-		qrc = query_flag(0x05, 0x01, &flag);
-		if (!qrc && !(flag & 1))
-			break;
-		delay_ms(5);
+	if (rc) {
+		dump_raw("INIT");
+		con_str("UFS", "device init read failed: stop");
+		return;
 	}
-	con_hex2("INIT", "poll rc=", qrc, "n=", polls);
+	uint32_t qrc = 0, polls = 0;
+	if (flag & 1) {
+		qrc = query_flag(0x06, 0x01, 0);	/* SET FLAG fDeviceInit */
+		con_hex2("INIT", "set rc=", qrc, "x=", 0);
+		for (polls = 0; !qrc && polls < 300; polls++) {
+			flag = 1;
+			qrc = query_flag(0x05, 0x01, &flag);
+			if (!qrc && !(flag & 1))
+				break;
+			delay_ms(5);
+		}
+		con_hex2("INIT", "poll rc=", qrc, "n=", polls);
+	} else {
+		con_str("INIT", "already initialized");
+	}
 	if (qrc) {
 		dump_raw("INIT");
 		con_str("UFS", "device init failed: stop");

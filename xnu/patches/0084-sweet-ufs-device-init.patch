@@ -1,8 +1,8 @@
 diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
-index 38d0582..c0d2f68 100644
+index 38d0582bff7856a0a3bd4da9501653b5e5e34a12..b689d6df3e2c7dca09b4521e4c7bdbcfcf46edaf 100644
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
-@@ -143,11 +143,12 @@ dma_clean(uint32_t off, uint32_t len)
+@@ -143,11 +143,12 @@
  }
  
  /*
@@ -18,7 +18,7 @@ index 38d0582..c0d2f68 100644
  {
  	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
  	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
-@@ -155,17 +156,6 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+@@ -155,17 +156,6 @@
  
  	assert(len <= BOUNCE_SIZE);
  	bzero(utrd, sizeof(*utrd));
@@ -36,7 +36,7 @@ index 38d0582..c0d2f68 100644
  
  	/* DD: 1 = memory to device, 2 = device to memory. */
  	utrd->dw0 = (1u << 28) | ((len ? (write ? 1u : 2u) : 0u) << 25) | (1u << 24);
-@@ -186,7 +176,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+@@ -186,7 +176,7 @@
  
  	if (su.cache) {
  		dma_clean(DMA_UTRL, sizeof(*utrd));
@@ -45,7 +45,7 @@ index 38d0582..c0d2f68 100644
  		dma_sync(DMA_UCD + offsetof(struct ucd, resp), sizeof(ucd->resp));
  		if (len) {
  			dma_clean(DMA_UCD + offsetof(struct ucd, prdt),
-@@ -221,7 +211,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+@@ -221,7 +211,7 @@
  		uint64_t now = mach_absolute_time();
  		if (now > deadline) {
  			ufs_wr(REG_UTRLCLR, ~1u);
@@ -54,7 +54,7 @@ index 38d0582..c0d2f68 100644
  			return ETIMEDOUT;
  		}
  		if (sleepable && now >= spin_until) {
-@@ -249,14 +239,129 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+@@ -249,14 +239,143 @@
  	}
  
  	uint32_t ocs = utrd->dw2 & 0xff;
@@ -150,18 +150,32 @@ index 38d0582..c0d2f68 100644
 +}
 +
 +/*
-+ * Device initialization: set fDeviceInit and poll until the device clears it
-+ * (Linux waits up to 1500 ms, 5-10 ms between polls). Returns 0 once ready.
++ * Device initialization. Read fDeviceInit; if it is already clear the device
++ * (or an earlier OS in the same power cycle) finished initializing and no SET
++ * is needed. Otherwise SET it and poll until the device clears it (Linux
++ * waits up to 1500 ms, 5-10 ms between polls). Returns 0 once ready.
++ *
++ * On b4q the device reports flag 0 but answers SET_FLAG with response 0xFF
++ * (QUERY_RESULT_GENERAL_FAILURE) when it is already initialized, so an
++ * unconditional SET (as Linux does during host probe) would fail here.
 + */
 +static int
 +ufs_device_init(void)
 +{
-+	uint32_t flag = 1;
++	uint32_t flag = 0xffffffff;
 +	int error;
 +	unsigned polls;
 +
 +	error = ufs_query_flag(0x05, 0x01, &flag);      /* READ FLAG fDeviceInit */
-+	printf("SWEET UFS: fDeviceInit read: errno %d, flag %u\n", error, flag);
++	if (error) {
++		printf("SWEET UFS: fDeviceInit read failed: %d\n", error);
++		return error;
++	}
++	printf("SWEET UFS: fDeviceInit read: flag %u\n", flag);
++	if (!(flag & 1)) {
++		printf("SWEET UFS: device already initialized\n");
++		return 0;
++	}
 +	error = ufs_query_flag(0x06, 0x01, NULL);       /* SET FLAG fDeviceInit */
 +	if (error) {
 +		printf("SWEET UFS: fDeviceInit set failed: %d\n", error);
@@ -173,7 +187,7 @@ index 38d0582..c0d2f68 100644
 +			printf("SWEET UFS: fDeviceInit poll failed: %d\n", error);
 +			return error;
 +		}
-+		if (!flag) {
++		if (!(flag & 1)) {
 +			printf("SWEET UFS: fDeviceInit cleared after %u polls\n", polls + 1);
 +			return 0;
 +		}
@@ -186,14 +200,14 @@ index 38d0582..c0d2f68 100644
  /* READ(10) of count device blocks at lba into the bounce buffer. */
  static int
  ufs_read_blocks(uint64_t lba, uint32_t count)
-@@ -624,6 +729,10 @@ sweet_ufs_init(void)
- 
+@@ -625,6 +744,10 @@
  	lck_mtx_lock(&sweet_ufs_lock);
  	error = ufs_take_over_host();
-+	if (!error) {
+ 	if (!error) {
 +		/* The device itself is not ready until fDeviceInit is cleared. */
 +		error = ufs_device_init();
 +	}
- 	if (!error) {
++	if (!error) {
  		static const uint8_t tur[6] = { 0x00 };
  		/* The first command after the bootloader may report a unit attention. */
+ 		for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
