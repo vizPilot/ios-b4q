@@ -738,14 +738,24 @@ TOUCH` correctly report not ported on b4q.
 
 Next, in order:
 
-1. Install the iOS root into `userdata`: build it with
-   `tools/mkiosroot.sh` from the IPSW 16.7.16 DMGs (BuildManifest
-   mapping: OS `087-86698-044.dmg`, SystemOS `087-86593-047.dmg`,
-   AppOS `087-86715-047.dmg`), apply `tools/sweet-root-tweaks.py`,
-   write the image to the `userdata` partition from TWRP (destructive:
-   Android data in `userdata` is lost; confirm first), then boot the
-   `sweetusb=0` payload and photograph. Expect HFS+ root mount and
-   launchd ignition; debug from there.
+1. Install the iOS root into `userdata` (built 2026-12-13): extracted
+   the IPSW 16.7.16 DMGs (BuildManifest mapping: OS
+   `087-86698-044.dmg`, SystemOS `087-86593-047.dmg`, AppOS
+   `087-86715-047.dmg`), ran `tools/mkiosroot.sh` in WSL as root
+   (apfs-fuse + mkfs.hfsplus; fsck repaired minor catalog/bitmap/count
+   issues), then applied `tools/sweet-root-tweaks.py` (launchd,
+   containers, migration, audio/MediaToolbox, SpringBoard/Setup prefs;
+   one warning: no mobileactivationd system container in the image, so
+   its data ark seeding was skipped). Final image, kept out of git at
+   `D:\b4q\ios16-root.img`: 17,179,869,184 B (16 GiB), SHA256
+   `6cd5664450c49119eb967aad72ec92f50c1d639af9d607e62252ad11f1d9e5ea`,
+   HFS+ volume `iOSRoot`, `fsck.hfsplus` OK after tweaks. **Not yet
+   flashed to `userdata`.** Next: from TWRP, `adb push` it to `/tmp`,
+   verify SHA256 on device, then (confirm first: this destroys Android
+   data in `userdata`) `dd` it to `/dev/block/by-name/userdata`
+   (bs=4M, conv=notrunc), `sync`, reboot into the `sweetusb=0` payload
+   and photograph. Expect HFS+ root mount and launchd ignition; debug
+   from there.
 2. Fix `sweet_usb_probe`'s GCC `ml_io_map` fault properly (why the
    second `io_map` call aborts at far `0xfffffe8ff133c000` while the
    UFS register map succeeded) before re-enabling USB probing; until
