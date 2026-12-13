@@ -646,13 +646,34 @@ UFS diagnosis: the device is not initialized (2026-12-11/12):
   offsets (dwords 4 and 5 are zero). TUR#0/SET/TUR#1 were unchanged
   (2/0402, SET 0xFF). So a link startup must follow a host reset, not be
   issued on the inherited operational link.
-- Next diagnostic does the full Linux cold bring-up in the shim: save
-  ABL's UTMRL base, stop both lists, mask interrupts, toggle HCE 1->0->1
-  (wait UICCOMMANDRDY), then DME_LINKSTARTUP, then program UTRLBA=ours
-  plus the saved UTMRLBA and run both lists, then NOP/READ/TUR/SET as
-  before.
+- The full cold bring-up build was flashed (readback verified) and
+  photographed (`D:\b4q\b4q-partufs.jpg`, OCR `ocr_ufs6_rot90.txt`). It
+  printed `RST off=0 hce=1`, `hcs=0x08` (UICRDY only), `UIC link rc=0
+  res=0`, `uecpa=0x80000010`; then NOP rc=0, READ flag 0, TUR#0 rc=4 with
+  sense 6/2900 (POWER ON OR RESET unit attention from the fresh link),
+  **`INIT set rc=0`, `poll rc=0 n=0`, TUR#1 rc=0**, REQUEST SENSE ok,
+  TUR#2 rc=0, READ CAPACITY last LBA 0x03B6B3FF with 4096-byte blocks,
+  READ rc=0 (`AA55`/type `EE`), GPT `EFI PART` (44 entries) and the
+  partition list including `userdata`. LUNs 1..5 TUR still printed
+  rc/st 0402 in this probe (per-LUN unit-attention handling is left to
+  the XNU scan path, which only needs LUN 0). So the proven sequence is:
+  save UTMRLBA, stop lists, HCE 1->0->1, DME_LINKSTARTUP, program
+  UTRLBA=ours + saved UTMRLBA, run both lists, NOP OUT, READ flag,
+  SET_FLAG unconditionally, poll, then SCSI.
+- Patch 0084 now ports exactly that sequence into `sweet_ufs.c`
+  (index `38d0582..1e0a2219`): `ufs_host_reset()` (HCE toggle +
+  UICCOMMANDRDY wait), `ufs_dme_link_startup()` (UIC 0x16, result check),
+  `ufs_take_over_host()` rewritten for the cold bring-up (CAP check,
+  saved UTMRLBA, DP check, our UTRL + restored UTMRL, doorbell guard
+  unchanged), `ufs_nop_out()`, unconditional SET + poll in
+  `ufs_device_init()`, tag 0 everywhere (task tag = slot), NOP IN 0x20
+  accepted by `ufs_submit()`. Sense parsing and the REQUEST
+  SENSE/retry from the previous 0084 revision are kept. The patch
+  applies cleanly and reproduces the edited source blob;
+  `tools/validate-repo.py` (run under WSL) passes all 84 patches.
 
-Diagnostic image for the next flash (`shim/out/shim-boot.img`, no payload):
+Proven shim image (`shim/out/shim-boot.img`, no payload; flashed and
+photographed on hardware as described above):
 606,224 bytes, SHA256
 `180cae76cdb0f9389aa5008964d7e013e2a4e407388754e1440a1818dc31af18`;
 kernel `Image` 184,320 B, SHA256
@@ -667,21 +688,18 @@ then resets (boot loop until recovery is booted).
 
 Next, in order:
 
-1. Flash this host-reset + LINKSTARTUP image and photograph it. Outcomes:
-   - `RST` ok, `UIC link res=0`, then `set rc=0` / `TUR#1 rc=0`: the cold
-     bring-up was the missing difference; port the full sequence to XNU.
-   - `RST` ok but `UIC link res!=0` or no DP: the bare-metal reset is
-     missing vendor clock/refclk handling (Linux `hce_enable_notify`);
-     compare with the SM8475 QCOM UFS clock sequence next.
-   - `UIC link res=0` but `set rc=4` again: SET is still rejected after a
-     genuinely fresh link; then test SET variants (value field,
-     descriptor reads) before touching device power mode.
-2. Once the shim proves the sequence, port host-reset + LINKSTARTUP +
-   NOP OUT + tag 0 + SET/poll into `sweet_ufs.c` (patch 0084), rebuild via
-   CI, repack the payload, flash, and
-   expect the next early-XNU stop or a "no root device" stop. 0084 already
-   parses sense (bytes 6/7, dseg 10..11, sense length 32..33, sense 34..51)
-   and retries once after REQUEST SENSE; HCS/HCE stay at 0x30/0x34.
+1. Commit/push the new patch 0084, build the kernel in CI (`macos-15`),
+   download the artifact and verify its SHA256, repack `payload.bin` +
+   `shim-boot.img` (+ Odin tar), and flash the payload build (confirm the
+   destructive step with the user first). Expected on hardware: XNU gets
+   past `IOFindBSDRoot`'s UFS failures; the next stop is whatever comes
+   after root-device discovery (still no iOS root in `userdata`), or an
+   XNU-specific difference in the reset/poll code paths (cache handling
+   in `ufs_submit()` is the main suspect; the shim ran uncached).
+2. If XNU still reports sense 2/04/02 after the ported sequence, compare
+   step by step against the shim logs (`RST`/`UIC`/`INIT` lines are
+   mirrored by `printf` in the driver) and check cache invalidation of
+   the UTRD/UCD around the reset and the first commands.
 3. Install the iOS root into `userdata` and debug iOS.
 4. Port b4q SPMI/PMIC GPIO keys (PM8350 GPIO 6 vol-up, PMK8350 PON pwr/resin)
    and MAX77705 charger.

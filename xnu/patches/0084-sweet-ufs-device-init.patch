@@ -1,24 +1,181 @@
 diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
-index 38d0582bff7856a0a3bd4da9501653b5e5e34a12..b689d6df3e2c7dca09b4521e4c7bdbcfcf46edaf 100644
+index 38d0582bff7856a0a3bd4da9501653b5e5e34a12..1e0a2219aede7710946ddca82b044ace4613ebfd 100644
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
-@@ -143,11 +143,12 @@
+@@ -2,10 +2,13 @@
+  * SWEET internal UFS root device.
+  *
+  * The Qualcomm UFS host (UFSHCI 2.1) is left enabled with the link up by the
+- * bootloader, which loaded our boot image from it. This driver reuses that
+- * state: it points the transfer request list at its own memory (verifying the
+- * host took it before ringing any doorbell) and issues polled SCSI commands,
+- * one at a time, to LUN 0. It finds one GPT partition by name (boot-arg
++ * bootloader, which loaded our boot image from it. Like Linux, this driver
++ * does not trust that state: on b4q hardware SET_FLAG was rejected (0xFF)
++ * and SCSI answered NOT READY until the host was reset (HCE toggle), the
++ * UniPro link was started up again (DME_LINKSTARTUP) and our own transfer
++ * request list was programmed (the bare-metal shim proved this sequence).
++ * It then issues polled SCSI commands, one at a time, to LUN 0. It finds
++ * one GPT partition by name (boot-arg
+  * ufsroot=, default "userdata") and exposes it as the BSD disk ufsroot0
+  * (rufsroot0), with 512-byte logical sectors over the device's 4 KiB blocks.
+  * Root on it with rd=ufsroot0.
+@@ -60,14 +63,26 @@ extern void sweet_usb_probe(void);
+ #define REG_IE          0x24
+ #define REG_HCS         0x30
+ #define REG_HCE         0x34
++#define REG_UECPA       0x38
+ #define REG_UTRLBA      0x50
+ #define REG_UTRLBAU     0x54
+ #define REG_UTRLDBR     0x58
+ #define REG_UTRLCLR     0x5c
+ #define REG_UTRLRSR     0x60
++#define REG_UTMRLBA     0x70
++#define REG_UTMRLBAU    0x74
++#define REG_UTMRLRSR    0x80
++#define REG_UIC_COMMAND 0x90
++#define REG_UIC_COMMAND_ARG_1 0x94
++#define REG_UIC_COMMAND_ARG_2 0x98
++#define REG_UIC_COMMAND_ARG_3 0x9c
+ 
+ #define HCS_DP          (1u << 0)
+ #define HCS_UTRLRDY     (1u << 1)
++#define HCS_UTMRLRDY    (1u << 2)
++#define HCS_UICRDY      (1u << 3)
++#define IS_UIC_COMMAND_COMPL (1u << 10)
++#define UIC_CMD_DME_LINK_STARTUP 0x16
+ #define CAP_64AS        (1u << 24)              /* 64-bit DMA addressing */
+ 
+ #define UFS_BLOCK       4096u
+@@ -104,7 +119,6 @@ static struct {
+ 	vm_offset_t dma;                        /* kernel VA of the DMA allocation */
+ 	uint64_t dma_pa;
+ 	uint8_t lun;
+-	uint8_t tag;
+ 	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
+ 	uint32_t secsize;                       /* logical sector size for the BSD layer */
+ 	bool writable;                          /* boot-arg ufsrw=1 */
+@@ -142,12 +156,116 @@ dma_clean(uint32_t off, uint32_t len)
+ 	clean_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
  }
  
++/* Poll HCE (bit 0 of REG_HCE) until it reads want, or the timeout passes. */
++static bool
++ufs_wait_hce(uint32_t want, uint64_t timeout_ns)
++{
++	uint64_t deadline;
++
++	nanoseconds_to_absolutetime(timeout_ns, &deadline);
++	deadline += mach_absolute_time();
++	for (;;) {
++		if ((ufs_rd(REG_HCE) & 1) == want) {
++			return true;
++		}
++		if (mach_absolute_time() > deadline) {
++			return (ufs_rd(REG_HCE) & 1) == want;
++		}
++		delay(100);
++	}
++}
++
++/* Poll HCS until every bit in set_mask is set, or the timeout passes. */
++static bool
++ufs_wait_hcs(uint32_t set_mask, uint64_t timeout_ns)
++{
++	uint64_t deadline;
++
++	nanoseconds_to_absolutetime(timeout_ns, &deadline);
++	deadline += mach_absolute_time();
++	for (;;) {
++		if ((ufs_rd(REG_HCS) & set_mask) == set_mask) {
++			return true;
++		}
++		if (mach_absolute_time() > deadline) {
++			return (ufs_rd(REG_HCS) & set_mask) == set_mask;
++		}
++		delay(100);
++	}
++}
++
  /*
 - * One SCSI command in slot 0, data (if any) to/from the bounce buffer
 - * (to the device when write is set). Returns 0 or an errno.
++ * Host reset by HCE toggle, as in Linux ufshcd_hba_enable(): stop both
++ * lists, mask interrupts, HCE 1->0->1 and wait for UICCOMMANDRDY. The
++ * bootloader leaves the host enabled with a live link, but issuing
++ * DME_LINKSTARTUP on that inherited link fails (UIC result 1) and
++ * SET_FLAG is rejected with 0xFF on b4q hardware; after this reset and a
++ * fresh LINKSTARTUP the shim got SET_FLAG accepted and SCSI working.
+  */
++static void
++ufs_host_reset(void)
++{
++	bool cleared, ready;
++
++	ufs_wr(REG_UTRLRSR, 0);
++	ufs_wr(REG_UTMRLRSR, 0);
++	ufs_wr(REG_IE, 0);
++	ufs_wr(REG_HCE, 0);
++	cleared = ufs_wait_hce(0, 100ull * NSEC_PER_USEC * 1000ull);
++	delay(1000);
++	ufs_wr(REG_HCE, 1);
++	delay(1000);
++	ready = ufs_wait_hcs(HCS_UICRDY, 1ull * NSEC_PER_SEC);
++	printf("SWEET UFS: host reset: hce cleared %d uic ready %d hce 0x%x hcs 0x%x is 0x%x\n",
++	    cleared, ready, ufs_rd(REG_HCE), ufs_rd(REG_HCS), ufs_rd(REG_IS));
++}
++
++/* UIC DME_LINKSTARTUP (0x16): bring the UniPro link up after the reset. */
+ static int
+-ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
++ufs_dme_link_startup(void)
++{
++	uint64_t deadline;
++	uint32_t is = ufs_rd(REG_IS);
++	uint32_t result;
++
++	ufs_wr(REG_IS, is);                     /* clear stale completion bits */
++	ufs_wr(REG_UIC_COMMAND_ARG_1, 0);
++	ufs_wr(REG_UIC_COMMAND_ARG_2, 0);
++	ufs_wr(REG_UIC_COMMAND_ARG_3, 0);
++	__builtin_arm_dsb(0xf);
++	ufs_wr(REG_UIC_COMMAND, UIC_CMD_DME_LINK_STARTUP);
++	nanoseconds_to_absolutetime(1ull * NSEC_PER_SEC, &deadline);
++	deadline += mach_absolute_time();
++	for (;;) {
++		is = ufs_rd(REG_IS);
++		if (is & IS_UIC_COMMAND_COMPL) {
++			break;
++		}
++		if (mach_absolute_time() > deadline) {
++			printf("SWEET UFS: DME_LINKSTARTUP timed out (is 0x%x hcs 0x%x)\n",
++			    is, ufs_rd(REG_HCS));
++			return ETIMEDOUT;
++		}
++		delay(100);
++	}
++	result = ufs_rd(REG_UIC_COMMAND_ARG_2) & 0xff;
++	ufs_wr(REG_IS, is);
++	(void)ufs_wait_hcs(HCS_UICRDY, 1ull * NSEC_PER_SEC);
++	printf("SWEET UFS: DME_LINKSTARTUP result %u is 0x%x hcs 0x%x uecpa 0x%x\n",
++	    result, is, ufs_rd(REG_HCS), ufs_rd(REG_UECPA));
++	if (result != 0) {
++		return EIO;
++	}
++	return 0;
++}
++
++/*
 + * Submit the UPIU already built in ucd->cmd (upiu_len bytes) in slot 0, with
 + * len data bytes to/from the bounce buffer (to the device when write is set).
 + * Returns 0 or an errno. opcode is only used in the failure message.
-  */
- static int
--ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
++ */
++static int
 +ufs_submit(uint8_t opcode, unsigned upiu_len, uint32_t len, bool write)
  {
  	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
  	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
-@@ -155,17 +156,6 @@
+@@ -155,17 +273,6 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
  
  	assert(len <= BOUNCE_SIZE);
  	bzero(utrd, sizeof(*utrd));
@@ -36,7 +193,7 @@ index 38d0582bff7856a0a3bd4da9501653b5e5e34a12..b689d6df3e2c7dca09b4521e4c7bdbcf
  
  	/* DD: 1 = memory to device, 2 = device to memory. */
  	utrd->dw0 = (1u << 28) | ((len ? (write ? 1u : 2u) : 0u) << 25) | (1u << 24);
-@@ -186,7 +176,7 @@
+@@ -186,7 +293,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
  
  	if (su.cache) {
  		dma_clean(DMA_UTRL, sizeof(*utrd));
@@ -45,7 +202,7 @@ index 38d0582bff7856a0a3bd4da9501653b5e5e34a12..b689d6df3e2c7dca09b4521e4c7bdbcf
  		dma_sync(DMA_UCD + offsetof(struct ucd, resp), sizeof(ucd->resp));
  		if (len) {
  			dma_clean(DMA_UCD + offsetof(struct ucd, prdt),
-@@ -221,7 +211,7 @@
+@@ -221,7 +328,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
  		uint64_t now = mach_absolute_time();
  		if (now > deadline) {
  			ufs_wr(REG_UTRLCLR, ~1u);
@@ -54,12 +211,12 @@ index 38d0582bff7856a0a3bd4da9501653b5e5e34a12..b689d6df3e2c7dca09b4521e4c7bdbcf
  			return ETIMEDOUT;
  		}
  		if (sleepable && now >= spin_until) {
-@@ -249,14 +239,143 @@
+@@ -249,14 +356,168 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
  	}
  
  	uint32_t ocs = utrd->dw2 & 0xff;
 -	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[6] || ucd->resp[7]) {
-+	if (ocs || (ucd->resp[0] != 0x21 && ucd->resp[0] != 0x36) ||
++	if (ocs || (ucd->resp[0] != 0x20 && ucd->resp[0] != 0x21 && ucd->resp[0] != 0x36) ||
 +	    ucd->resp[6] || ucd->resp[7]) {
  		printf("SWEET UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
 -		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
@@ -86,7 +243,7 @@ index 38d0582bff7856a0a3bd4da9501653b5e5e34a12..b689d6df3e2c7dca09b4521e4c7bdbcf
 +	ucd->cmd[0] = 0x01;                     /* COMMAND UPIU */
 +	ucd->cmd[1] = len ? (write ? 0x20 : 0x40) : 0x00;      /* W: data out, R: data in */
 +	ucd->cmd[2] = su.lun;
-+	ucd->cmd[3] = ++su.tag;
++	ucd->cmd[3] = 0;                        /* task tag must match the UTRL slot */
 +	ucd->cmd[12] = (uint8_t)(len >> 24);
 +	ucd->cmd[13] = (uint8_t)(len >> 16);
 +	ucd->cmd[14] = (uint8_t)(len >> 8);
@@ -132,7 +289,7 @@ index 38d0582bff7856a0a3bd4da9501653b5e5e34a12..b689d6df3e2c7dca09b4521e4c7bdbcf
 +	bzero(ucd, sizeof(*ucd));
 +	ucd->cmd[0] = 0x16;                     /* QUERY REQUEST UPIU */
 +	ucd->cmd[2] = 0;                        /* device management: LUN 0 */
-+	ucd->cmd[3] = ++su.tag;
++	ucd->cmd[3] = 0;                        /* task tag must match the UTRL slot */
 +	/* dword_1 is big-endian: UPIU_HEADER_DWORD(0, func, 0, 0) -> func at byte 5. */
 +	ucd->cmd[5] = (opcode == 0x05) ? 0x01 : 0x81;   /* standard read/write */
 +	ucd->cmd[12] = opcode;
@@ -150,14 +307,38 @@ index 38d0582bff7856a0a3bd4da9501653b5e5e34a12..b689d6df3e2c7dca09b4521e4c7bdbcf
 +}
 +
 +/*
-+ * Device initialization. Read fDeviceInit; if it is already clear the device
-+ * (or an earlier OS in the same power cycle) finished initializing and no SET
-+ * is needed. Otherwise SET it and poll until the device clears it (Linux
-+ * waits up to 1500 ms, 5-10 ms between polls). Returns 0 once ready.
++ * NOP OUT UPIU (device management): confirms the device UTP layer answers
++ * after the link startup, as in Linux ufshcd_verify_dev_init(). The device
++ * replies NOP IN (0x20); ufs_submit has already checked the response code.
++ */
++static int
++ufs_nop_out(void)
++{
++	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
++	int error;
++
++	bzero(ucd, sizeof(*ucd));
++	ucd->cmd[0] = 0x00;                     /* NOP OUT UPIU */
++	ucd->cmd[3] = 0;                        /* task tag = UTRL slot */
++	error = ufs_submit(0x00, 32, 0, false);
++	if (!error && ucd->resp[0] != 0x20) {
++		printf("SWEET UFS: NOP OUT unexpected response 0x%x\n", ucd->resp[0]);
++		return EIO;
++	}
++	return error;
++}
++
++/*
++ * Device initialization, exactly as Linux ufshcd_complete_dev_init() after
++ * ufshcd_probe_hba()'s link startup: NOP OUT, then SET fDeviceInit (flag
++ * idn 1, unconditionally) and poll READ_FLAG until the device clears it
++ * (Linux waits up to 1500 ms, 5-10 ms between polls).
 + *
-+ * On b4q the device reports flag 0 but answers SET_FLAG with response 0xFF
-+ * (QUERY_RESULT_GENERAL_FAILURE) when it is already initialized, so an
-+ * unconditional SET (as Linux does during host probe) would fail here.
++ * On b4q the flag reads 0 even before SET, yet SCSI answered
++ * 2/04/02 and SET was rejected with 0xFF while the link was the one
++ * inherited from the bootloader. After the host reset + fresh
++ * DME_LINKSTARTUP in ufs_take_over_host() the same SET is accepted, so
++ * never skip it based on the flag value.
 + */
 +static int
 +ufs_device_init(void)
@@ -166,16 +347,17 @@ index 38d0582bff7856a0a3bd4da9501653b5e5e34a12..b689d6df3e2c7dca09b4521e4c7bdbcf
 +	int error;
 +	unsigned polls;
 +
++	error = ufs_nop_out();
++	printf("SWEET UFS: NOP OUT: %d\n", error);
++	if (error) {
++		return error;
++	}
 +	error = ufs_query_flag(0x05, 0x01, &flag);      /* READ FLAG fDeviceInit */
 +	if (error) {
 +		printf("SWEET UFS: fDeviceInit read failed: %d\n", error);
 +		return error;
 +	}
 +	printf("SWEET UFS: fDeviceInit read: flag %u\n", flag);
-+	if (!(flag & 1)) {
-+		printf("SWEET UFS: device already initialized\n");
-+		return 0;
-+	}
 +	error = ufs_query_flag(0x06, 0x01, NULL);       /* SET FLAG fDeviceInit */
 +	if (error) {
 +		printf("SWEET UFS: fDeviceInit set failed: %d\n", error);
@@ -200,14 +382,70 @@ index 38d0582bff7856a0a3bd4da9501653b5e5e34a12..b689d6df3e2c7dca09b4521e4c7bdbcf
  /* READ(10) of count device blocks at lba into the bounce buffer. */
  static int
  ufs_read_blocks(uint64_t lba, uint32_t count)
-@@ -625,6 +744,10 @@
+@@ -357,28 +618,46 @@ ufs_find_partition(const char *want)
+ static int
+ ufs_take_over_host(void)
+ {
+-	uint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);
+-	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
+-		printf("SWEET UFS: host not ready (hce 0x%x hcs 0x%x)\n", hce, hcs);
+-		return ENXIO;
+-	}
+-	if (ufs_rd(REG_UTRLDBR)) {
+-		printf("SWEET UFS: requests outstanding from the bootloader\n");
+-		return EBUSY;
+-	}
++	int error;
+ 	/* With RAM above 4 GiB (mkadt.py --highmem) the DMA memory can be there too. */
+ 	if (((su.dma_pa + DMA_SIZE - 1) >> 32) && !(ufs_rd(REG_CAP) & CAP_64AS)) {
+ 		printf("SWEET UFS: DMA memory at 0x%llx but the host has no 64-bit addressing\n",
+ 		    su.dma_pa);
+ 		return ENXIO;
+ 	}
++	/*
++	 * Cold bring-up, as in Linux probe: the bootloader's enabled/linked
++	 * state is not enough on b4q (LINKSTARTUP fails on the live link and
++	 * SET_FLAG is rejected). Save its task-list base, reset the host,
++	 * start the link up again, then program our own lists.
++	 */
++	uint32_t saved_utmrlba = ufs_rd(REG_UTMRLBA);
++	uint32_t saved_utmrlbau = ufs_rd(REG_UTMRLBAU);
++
++	printf("SWEET UFS: handoff hce 0x%x hcs 0x%x utmrl 0x%x\n",
++	    ufs_rd(REG_HCE), ufs_rd(REG_HCS), saved_utmrlba);
++	ufs_host_reset();
++	error = ufs_dme_link_startup();
++	if (error) {
++		return error;
++	}
++	if (!(ufs_rd(REG_HCS) & HCS_DP)) {
++		printf("SWEET UFS: device not present after link startup (hcs 0x%x)\n",
++		    ufs_rd(REG_HCS));
++		return ENXIO;
++	}
+ 	ufs_wr(REG_IE, 0);                      /* polled operation */
+ 	ufs_wr(REG_IS, ufs_rd(REG_IS));
+ 	ufs_wr(REG_UTRLRSR, 0);
++	ufs_wr(REG_UTMRLRSR, 0);
+ 	uint64_t list = su.dma_pa + DMA_UTRL;
+ 	ufs_wr(REG_UTRLBA, (uint32_t)list);
+ 	ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
++	ufs_wr(REG_UTMRLBA, saved_utmrlba);
++	ufs_wr(REG_UTMRLBAU, saved_utmrlbau);
++	__builtin_arm_dsb(0xf);
+ 	ufs_wr(REG_UTRLRSR, 1);
++	ufs_wr(REG_UTMRLRSR, 1);
+ 	/* Never ring a doorbell unless the host uses our list. */
+ 	if (ufs_rd(REG_UTRLBA) != (uint32_t)list || ufs_rd(REG_UTRLBAU) != (uint32_t)(list >> 32) ||
+ 	    !(ufs_rd(REG_UTRLRSR) & 1)) {
+@@ -624,6 +903,10 @@ sweet_ufs_init(void)
+ 
  	lck_mtx_lock(&sweet_ufs_lock);
  	error = ufs_take_over_host();
- 	if (!error) {
++	if (!error) {
 +		/* The device itself is not ready until fDeviceInit is cleared. */
 +		error = ufs_device_init();
 +	}
-+	if (!error) {
+ 	if (!error) {
  		static const uint8_t tur[6] = { 0x00 };
  		/* The first command after the bootloader may report a unit attention. */
- 		for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
