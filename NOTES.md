@@ -243,9 +243,9 @@ gh run download RUN_ID -R vizPilot/ios-b4q -n xnu-kernel -D xnu/out
 The workflow builds `xnu-8796.141.3` with `MACHINE_CONFIG=SWEET` and
 `MACOS_VERSION=13.5`. The kernel is still named `kernel.development.sweet`.
 
-This workspace has **not** run that workflow: `gh` is not installed and no
-GitHub token is configured. If CI is unavailable, the patch series still
-validates with `git apply`, but the kernel is unbuilt.
+`gh` is available inside WSL (`gh run watch/download`). The kernel for
+the current patch series was built by CI run `49149598018` (success,
+9m8s, `macos-15`); see section 11 for its hash and artifacts.
 
 ### 6.2 DTB, ADT, payload, boot image
 
@@ -686,16 +686,29 @@ SENSE(6), TUR#2, READ CAPACITY, READ(10) LBA 0-1, GPT and partitions,
 REPORT LUNS and TUR on LUNs 1..5. It holds the screen for 3 minutes and
 then resets (boot loop until recovery is booted).
 
+CI/payload state (2026-12-13): commit `6a6b2df` (new patch 0084) built
+successfully in CI run `49149598018` (9m8s, `macos-15`).
+`kernel.development.sweet` (17,188,440 B) SHA256
+`dc6915499b99fc45fd13e60544757f25ece685f0f85ae07b208f8d60a1a3e778`
+(matches the artifact `SHA256SUMS`). Repacked with `mkadt.py
+--highmem` (ADT 12,772 B), `mkpayload.py` (`payload.bin` 16,596,032 B,
+SHA256 `4e04bbe97de1c3fb9169c48ac747258752dc117078b339eccfc45097cf99dd82`)
+and `shim/build.sh` (`shim-boot.img` 17,199,120 B, SHA256
+`0c54f36cec6912304a37158f21ce44c5d32da4fa911c16f908f52449518b92cc`;
+Odin tar `b4q-payload-boot.tar` 17,203,200 B, SHA256
+`5d2f942ea2a7cf984a3c4c1caae10ddc0a0eb7badb5ea3ddde7f5a62a01a3829`).
+The proven diagnostic-only image is preserved as
+`shim/out/shim-boot-ufsproven.img`. The payload build is **not yet
+flashed**: that is the next hardware step (confirm first).
+
 Next, in order:
 
-1. Commit/push the new patch 0084, build the kernel in CI (`macos-15`),
-   download the artifact and verify its SHA256, repack `payload.bin` +
-   `shim-boot.img` (+ Odin tar), and flash the payload build (confirm the
-   destructive step with the user first). Expected on hardware: XNU gets
-   past `IOFindBSDRoot`'s UFS failures; the next stop is whatever comes
-   after root-device discovery (still no iOS root in `userdata`), or an
-   XNU-specific difference in the reset/poll code paths (cache handling
-   in `ufs_submit()` is the main suspect; the shim ran uncached).
+1. Flash the payload `shim-boot.img` (`0c54f36c…`) from TWRP and
+   photograph the result. Expected: XNU gets past `IOFindBSDRoot`'s UFS
+   failures; the next stop is whatever comes after root-device
+   discovery (still no iOS root in `userdata`), or an XNU-specific
+   difference in the reset/poll code paths (cache handling in
+   `ufs_submit()` is the main suspect; the shim ran uncached).
 2. If XNU still reports sense 2/04/02 after the ported sequence, compare
    step by step against the shim logs (`RST`/`UIC`/`INIT` lines are
    mirrored by `printf` in the driver) and check cache invalidation of
