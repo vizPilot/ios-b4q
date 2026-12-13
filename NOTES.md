@@ -636,34 +636,49 @@ UFS diagnosis: the device is not initialized (2026-12-11/12):
   HCE/HCS ready. Next diagnostic issues it (poll IS bit 10, log ARG2
   result/HCS/UECPA) before NOP/READ/SET, and dumps the first six dwords of
   every READ response (`RD`) to confirm the flag value offset on hardware.
+- That DME build was flashed (readback verified) and photographed
+  (`D:\b4q\b4q-ufs5.jpg`, OCR `ocr_ufs5_rot90.txt`). It printed
+  `UIC link rc=0 res=1` with `is=0x404` (UIC_COMMAND_COMPL|UIC_ERROR) and
+  `hcs=0x10F`: DME_LINKSTARTUP **completed but failed** (UIC result 1) when
+  issued on ABL's already-live link. NOP still returned 0x20 and READ still
+  `flag=0`; the `RD` dump (`0=36000000 1=00010000 2=00000000 3=05010000
+  4=00000000 5=00000000`) confirms the flag is really 0 under both candidate
+  offsets (dwords 4 and 5 are zero). TUR#0/SET/TUR#1 were unchanged
+  (2/0402, SET 0xFF). So a link startup must follow a host reset, not be
+  issued on the inherited operational link.
+- Next diagnostic does the full Linux cold bring-up in the shim: save
+  ABL's UTMRL base, stop both lists, mask interrupts, toggle HCE 1->0->1
+  (wait UICCOMMANDRDY), then DME_LINKSTARTUP, then program UTRLBA=ours
+  plus the saved UTMRLBA and run both lists, then NOP/READ/TUR/SET as
+  before.
 
 Diagnostic image for the next flash (`shim/out/shim-boot.img`, no payload):
 606,224 bytes, SHA256
-`45696bb3c20c84c4da4af1f4c3ca14d7dde34cad2edf161032401c915c97295d`;
+`180cae76cdb0f9389aa5008964d7e013e2a4e407388754e1440a1818dc31af18`;
 kernel `Image` 184,320 B, SHA256
-`dddeedd6fb89befd882525ddda750977844817d1275cb95df7042dbf84f56c7b`;
+`b9b61cf83e216208b6650b76aa975876da52bcb6f6e660485fa5f7c5352176d7`;
 DTB 410,493 B, boot header v2, `SEANDROIDENFORCE` footer, console scale 2.
-It prints the HCS/HCE/register words, then `UIC link` (DME_LINKSTARTUP
-result/IS/HCS/UECPA), `INIT nop/read` plus the `RD` response dwords, `TUR#0`
-(pre-SET), `set`/`poll`, `TUR#1`, REQUEST SENSE(6), TUR#2, READ CAPACITY,
-READ(10) LBA 0-1, GPT and partitions, REPORT LUNS and TUR on LUNs 1..5. It
-holds the screen for 3 minutes and then resets (boot loop until recovery is
-booted).
+It prints the HCS/HCE/register words, then `RST` (HCE toggle), `UIC link`
+(DME_LINKSTARTUP result/IS/HCS/UECPA), `INIT nop/read` plus the `RD`
+response dwords, `TUR#0` (pre-SET), `set`/`poll`, `TUR#1`, REQUEST
+SENSE(6), TUR#2, READ CAPACITY, READ(10) LBA 0-1, GPT and partitions,
+REPORT LUNS and TUR on LUNs 1..5. It holds the screen for 3 minutes and
+then resets (boot loop until recovery is booted).
 
 Next, in order:
 
-1. Flash this DME_LINKSTARTUP image and photograph it. Outcomes that matter:
-   - `UIC link rc=0 res=0` and then `set rc=0` / `TUR#1 rc=0`: the missing
-     link startup was the difference; port the full sequence to XNU.
-   - `UIC link` timeout or nonzero result: the inherited ABL link does not
-     accept a new LINKSTARTUP that way; next step is a full host reset
-     (HCE toggle) followed by link startup and reprogramming the lists.
-   - `UIC link rc=0` but `set rc=4` again: SET is still rejected after a
-     fresh link; check the `RD` dump for the real flag location, then test
-     SET variants (value field, descriptor reads) before touching power.
-2. Once the shim proves the sequence, port DME_LINKSTARTUP + NOP OUT +
-   tag 0 + SET/poll into `sweet_ufs.c` (patch 0084), rebuild via CI, repack
-   the payload, flash, and
+1. Flash this host-reset + LINKSTARTUP image and photograph it. Outcomes:
+   - `RST` ok, `UIC link res=0`, then `set rc=0` / `TUR#1 rc=0`: the cold
+     bring-up was the missing difference; port the full sequence to XNU.
+   - `RST` ok but `UIC link res!=0` or no DP: the bare-metal reset is
+     missing vendor clock/refclk handling (Linux `hce_enable_notify`);
+     compare with the SM8475 QCOM UFS clock sequence next.
+   - `UIC link res=0` but `set rc=4` again: SET is still rejected after a
+     genuinely fresh link; then test SET variants (value field,
+     descriptor reads) before touching device power mode.
+2. Once the shim proves the sequence, port host-reset + LINKSTARTUP +
+   NOP OUT + tag 0 + SET/poll into `sweet_ufs.c` (patch 0084), rebuild via
+   CI, repack the payload, flash, and
    expect the next early-XNU stop or a "no root device" stop. 0084 already
    parses sense (bytes 6/7, dseg 10..11, sense length 32..33, sense 34..51)
    and retries once after REQUEST SENSE; HCS/HCE stay at 0x30/0x34.

@@ -25,7 +25,11 @@
 #define REG_UTRLDBR	0x58
 #define REG_UTRLCLR	0x5c
 #define REG_UTRLRSR	0x60
+#define REG_IE		0x24
 #define REG_UECPA	0x38
+#define REG_UTMRLBA	0x70
+#define REG_UTMRLBAU	0x74
+#define REG_UTMRLRSR	0x80
 #define REG_UIC_COMMAND	0x90
 #define REG_UIC_COMMAND_ARG_1	0x94
 #define REG_UIC_COMMAND_ARG_2	0x98
@@ -335,12 +339,39 @@ static uint32_t dme_link_startup(uint32_t *result, uint32_t *is_out)
 			return 1;
 		}
 	}
-	/* Wait until the lists are ready again after the link restart. */
+	/* Wait until the UIC command layer is ready again (lists come later). */
 	start = ticks();
-	while ((ufs_rd(REG_HCS) & 0x0e) != 0x0e &&
-	       ticks() - start <= 19200000)
+	while (!(ufs_rd(REG_HCS) & 0x08) && ticks() - start <= 19200000)
 		;
 	return 0;
+}
+
+/*
+ * Host reset by HCE toggle, as in Linux ufshcd_hba_enable(): stop the
+ * lists, disable interrupts, HCE 1->0->1 and wait for UICCOMMANDRDY.
+ * ABL left the controller enabled with a live link; issuing
+ * DME_LINKSTARTUP directly on that inherited link failed on hardware
+ * (UIC result 1), so the controller must be reset first.
+ */
+static uint32_t host_reset(void)
+{
+	ufs_wr(REG_UTRLRSR, 0);
+	ufs_wr(REG_UTMRLRSR, 0);
+	ufs_wr(REG_IE, 0);
+	ufs_wr(REG_HCE, 0);
+	uint64_t start = ticks();
+	while ((ufs_rd(REG_HCE) & 1) && ticks() - start <= 1920000)	/* 100 ms */
+		;
+	uint32_t off_failed = (ufs_rd(REG_HCE) & 1) ? 1 : 0;
+	delay_ms(1);
+	ufs_wr(REG_HCE, 1);
+	delay_ms(1);
+	start = ticks();
+	while (!(ufs_rd(REG_HCS) & 0x08) && ticks() - start <= 19200000)	/* 1 s */
+		;
+	con_hex2("RST", "off=", off_failed, "hce=", ufs_rd(REG_HCE));
+	con_hex2("RST", "hcs=", ufs_rd(REG_HCS), "is=", ufs_rd(REG_IS));
+	return off_failed;
 }
 
 static uint32_t read_blocks(uint32_t lba, uint32_t count, void *buf)
@@ -413,21 +444,39 @@ void test_ufs(void)
 	con_hex2("UFS", "utrlba=", ufs_rd(REG_UTRLBA), "hi=", ufs_rd(REG_UTRLBAU));
 	con_hex2("UFS", "dbr=", ufs_rd(REG_UTRLDBR), "nutrs=", (cap & 0x1f) + 1);
 
-	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
-		con_str("UFS", "host not enabled/ready: stop");
-		return;
-	}
-	if (ufs_rd(REG_UTRLDBR)) {
-		con_str("UFS", "requests outstanding: stop");
+	/*
+	 * Full Linux-style cold bring-up. ABL left HCE=1/HCS ready with a live
+	 * link, but DME_LINKSTARTUP on that inherited link completed with UIC
+	 * result 1 on hardware and SET_FLAG stayed 0xFF. So: save ABL's task
+	 * list base, reset the host (HCE toggle), issue LINKSTARTUP, then
+	 * program our transfer list (and restore the task list) ourselves.
+	 */
+	uint32_t saved_utmrlba = ufs_rd(REG_UTMRLBA);
+	uint32_t saved_utmrlbau = ufs_rd(REG_UTMRLBAU);
+	con_hex2("UFS", "utmrl=", saved_utmrlba, "rsr=", ufs_rd(REG_UTMRLRSR));
+	uint32_t rrc = host_reset();
+	con_hex2("RST", "rc=", rrc, "hce=", ufs_rd(REG_HCE));
+	uint32_t uic_res = 0xffffff, uic_is = 0;
+	uint32_t lrc = dme_link_startup(&uic_res, &uic_is);
+	con_hex2("UIC", "link rc=", lrc, "res=", uic_res);
+	con_hex2("UIC", "is=", uic_is, "hcs=", ufs_rd(REG_HCS));
+	con_hex2("UIC", "uecpa=", ufs_rd(REG_UECPA), "rsr=", ufs_rd(REG_UTRLRSR));
+	if (!(ufs_rd(REG_HCS) & HCS_DP)) {
+		con_str("UIC", "device not present: stop");
 		return;
 	}
 
-	/* Take over the transfer request list: stop, point at ours, run. */
+	/* Program the lists: stop, point at ours (task list restored), run. */
 	ufs_wr(REG_UTRLRSR, 0);
+	ufs_wr(REG_UTMRLRSR, 0);
 	uintptr_t list = (uintptr_t)utrl;
 	ufs_wr(REG_UTRLBA, (uint32_t)list);
 	ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
+	ufs_wr(REG_UTMRLBA, saved_utmrlba);
+	ufs_wr(REG_UTMRLBAU, saved_utmrlbau);
+	__asm__ volatile("dsb sy" ::: "memory");
 	ufs_wr(REG_UTRLRSR, 1);
+	ufs_wr(REG_UTMRLRSR, 1);
 	con_hex2("UFS", "ours=", (uint32_t)list, "rsr=", ufs_rd(REG_UTRLRSR));
 	/*
 	 * Never ring a doorbell unless the host really uses our list: otherwise
@@ -437,24 +486,6 @@ void test_ufs(void)
 	    !(ufs_rd(REG_UTRLRSR) & 1)) {
 		con_str("UFS", "list base not taken: stop");
 		return;
-	}
-
-	/*
-	 * Linux does link startup before verify/complete-dev-init. Issue
-	 * DME_LINKSTARTUP on the inherited ABL link, then restore our list
-	 * programming in case the restart dropped the run/stop bit.
-	 */
-	uint32_t uic_res = 0xffffff, uic_is = 0;
-	uint32_t lrc = dme_link_startup(&uic_res, &uic_is);
-	con_hex2("UIC", "link rc=", lrc, "res=", uic_res);
-	con_hex2("UIC", "is=", uic_is, "hcs=", ufs_rd(REG_HCS));
-	con_hex2("UIC", "uecpa=", ufs_rd(REG_UECPA), "rsr=", ufs_rd(REG_UTRLRSR));
-	if (ufs_rd(REG_UTRLBA) != (uint32_t)list || ufs_rd(REG_UTRLBAU) != (uint32_t)(list >> 32) ||
-	    !(ufs_rd(REG_UTRLRSR) & 1)) {
-		ufs_wr(REG_UTRLBA, (uint32_t)list);
-		ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
-		ufs_wr(REG_UTRLRSR, 1);
-		con_str("UIC", "list restored");
 	}
 
 	uint32_t ocs = 0, st = 0, rc;
