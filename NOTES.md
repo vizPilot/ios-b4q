@@ -698,21 +698,40 @@ and `shim/build.sh` (`shim-boot.img` 17,199,120 B, SHA256
 Odin tar `b4q-payload-boot.tar` 17,203,200 B, SHA256
 `5d2f942ea2a7cf984a3c4c1caae10ddc0a0eb7badb5ea3ddde7f5a62a01a3829`).
 The proven diagnostic-only image is preserved as
-`shim/out/shim-boot-ufsproven.img`. The payload build is **not yet
-flashed**: that is the next hardware step (confirm first).
+`shim/out/shim-boot-ufsproven.img`.
+
+First payload flash (2026-12-13, readback SHA256 verified,
+`D:\b4q\b4q-xnu-ufs.jpg`): XNU panicked with a kernel data abort
+(pc `0xfffffe00074edcc8`, lr `0xfffffe00074edccc`, far
+`0xfffffe8ff133c000`, esr `0x96000010`). Symbolized against the CI
+kernel (`llvm-nm`): pc is in `_sweet_usb_probe+0x5c` at the
+`ml_io_map(GCC_PA, GCC_SIZE)` call, called from
+`_sweet_ufs_rootdev+0xb54` under `IOFindBSDRoot+0x6b4`. That call site
+is at the **end** of `sweet_ufs_init()` (after take-over, device-init,
+TUR and partition find), so the XNU UFS cold-start sequence got the
+driver through bring-up; the crash is in the optional read-only USB
+probe mapping the GCC block at PA 0x100000 (`io_map` path), not in UFS.
+Workaround without a kernel rebuild: add `sweetusb=0` to the payload
+cmdline (the probe already honours it). Repacked payload
+(`sweetusb=0`): `payload.bin` SHA256
+`bb3248fa7f4cab4116941733c75ec93ad9aa61c8bfb46cd3121e0eca4d1287e2`,
+`shim-boot.img` (17,199,120 B) SHA256
+`d61cc08e82b1951da676f93da8776ebf58e6e5deed2a79635ee317418903e1fd`,
+Odin tar SHA256
+`c6e19c93da4d9d55939eb1dd4a8dc81ca66b03a1f72a2546a6f4c63aa0df3a1e`.
+**Not yet flashed.**
 
 Next, in order:
 
-1. Flash the payload `shim-boot.img` (`0c54f36c…`) from TWRP and
-   photograph the result. Expected: XNU gets past `IOFindBSDRoot`'s UFS
-   failures; the next stop is whatever comes after root-device
-   discovery (still no iOS root in `userdata`), or an XNU-specific
-   difference in the reset/poll code paths (cache handling in
-   `ufs_submit()` is the main suspect; the shim ran uncached).
-2. If XNU still reports sense 2/04/02 after the ported sequence, compare
-   step by step against the shim logs (`RST`/`UIC`/`INIT` lines are
-   mirrored by `printf` in the driver) and check cache invalidation of
-   the UTRD/UCD around the reset and the first commands.
+1. Flash the `sweetusb=0` payload `shim-boot.img` (`d61cc08e…`) from
+   TWRP and photograph the result. Expected: XNU runs past
+   `sweet_ufs_init()` (USB probe skipped) into root-device discovery;
+   the next stop should be the missing iOS root in `userdata` (or
+   whatever follows), not the UFS 2/0402 failure.
+2. Fix `sweet_usb_probe`'s GCC `ml_io_map` fault properly (why the
+   second `io_map` call aborts at far `0xfffffe8ff133c000` while the
+   UFS register map succeeded) before re-enabling USB probing; until
+   then keep `sweetusb=0` on b4q.
 3. Install the iOS root into `userdata` and debug iOS.
 4. Port b4q SPMI/PMIC GPIO keys (PM8350 GPIO 6 vol-up, PMK8350 PON pwr/resin)
    and MAX77705 charger.
