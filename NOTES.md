@@ -719,25 +719,42 @@ cmdline (the probe already honours it). Repacked payload
 `d61cc08e82b1951da676f93da8776ebf58e6e5deed2a79635ee317418903e1fd`,
 Odin tar SHA256
 `c6e19c93da4d9d55939eb1dd4a8dc81ca66b03a1f72a2546a6f4c63aa0df3a1e`.
-**Not yet flashed.**
+
+Second payload flash (`sweetusb=0`, readback verified,
+`D:\b4q\b4q-xnu-ufs2.jpg`, OCR `ocr_xnu_ufs2.txt`): **the XNU UFS
+cold-start works**. Console shows `handoff hce 0x1 hcs 0x10f`,
+`host reset: hce cleared 1 uic ready 1 hcs 0x8`, `DME_LINKSTARTUP
+result 0 is 0x404 hcs 0xf uecpa 0x80000010`, `NOP OUT: 0`,
+`fDeviceInit read: flag 0`, `fDeviceInit cleared after 2 polls`, a
+TUR CHECK CONDITION with sense 6/2900 (the post-reset unit attention,
+cleared by the driver's REQUEST SENSE retry), then `"userdata" on LUN
+0: first block 0x394f00, 228708 MiB, read-write`, `BSD root: ufsroot0,
+major 1, minor 0`. Root mount then fails only because `userdata` still
+contains the Android filesystem: `hfs_ValidateHFSPlusVolumeHeader:
+unknown Volume Signature: ac83`, `hfs_mountfs returned error=22`,
+`cannot mount root, errno = 19` (mount(2) and mount(3)); the kernel
+continues into MAC/AMFI/HFS init afterwards. `SWEET KEYS`/`SWEET
+TOUCH` correctly report not ported on b4q.
 
 Next, in order:
 
-1. Flash the `sweetusb=0` payload `shim-boot.img` (`d61cc08e…`) from
-   TWRP and photograph the result. Expected: XNU runs past
-   `sweet_ufs_init()` (USB probe skipped) into root-device discovery;
-   the next stop should be the missing iOS root in `userdata` (or
-   whatever follows), not the UFS 2/0402 failure.
+1. Install the iOS root into `userdata`: build it with
+   `tools/mkiosroot.sh` from the IPSW 16.7.16 DMGs (BuildManifest
+   mapping: OS `087-86698-044.dmg`, SystemOS `087-86593-047.dmg`,
+   AppOS `087-86715-047.dmg`), apply `tools/sweet-root-tweaks.py`,
+   write the image to the `userdata` partition from TWRP (destructive:
+   Android data in `userdata` is lost; confirm first), then boot the
+   `sweetusb=0` payload and photograph. Expect HFS+ root mount and
+   launchd ignition; debug from there.
 2. Fix `sweet_usb_probe`'s GCC `ml_io_map` fault properly (why the
    second `io_map` call aborts at far `0xfffffe8ff133c000` while the
    UFS register map succeeded) before re-enabling USB probing; until
    then keep `sweetusb=0` on b4q.
-3. Install the iOS root into `userdata` and debug iOS.
-4. Port b4q SPMI/PMIC GPIO keys (PM8350 GPIO 6 vol-up, PMK8350 PON pwr/resin)
+3. Port b4q SPMI/PMIC GPIO keys (PM8350 GPIO 6 vol-up, PMK8350 PON pwr/resin)
    and MAX77705 charger.
-5. Port Zinitix ZTW522: RPMh L7 vote, QUPv3 SE1 GENI config, zinitix protocol
+4. Port Zinitix ZTW522: RPMh L7 vote, QUPv3 SE1 GENI config, zinitix protocol
    from `research/b4q/hw/zinitix.c`, then `sweet_hid_touch`.
-6. Add hall/fold and thermal; then revisit USB networking on b4q.
+5. Add hall/fold and thermal; then revisit USB networking on b4q.
 
 ## 12. Provenance and credits
 
