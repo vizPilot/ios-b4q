@@ -749,13 +749,19 @@ Next, in order:
    its data ark seeding was skipped). Final image, kept out of git at
    `D:\b4q\ios16-root.img`: 17,179,869,184 B (16 GiB), SHA256
    `6cd5664450c49119eb967aad72ec92f50c1d639af9d607e62252ad11f1d9e5ea`,
-   HFS+ volume `iOSRoot`, `fsck.hfsplus` OK after tweaks. **Not yet
-   flashed to `userdata`.** Next: from TWRP, `adb push` it to `/tmp`,
-   verify SHA256 on device, then (confirm first: this destroys Android
-   data in `userdata`) `dd` it to `/dev/block/by-name/userdata`
-   (bs=4M, conv=notrunc), `sync`, reboot into the `sweetusb=0` payload
-   and photograph. Expect HFS+ root mount and launchd ignition; debug
-   from there.
+   HFS+ volume `iOSRoot`, `fsck.hfsplus` OK after tweaks.
+   Flashed to `userdata` on 2026-12-13 from TWRP by chunks (TWRP
+   `/tmp` is only 3.1 GiB): split into 8 x 2 GiB parts
+   (`D:\b4q\rootparts\part-00..07`), each pushed to `/tmp/rootpart`,
+   SHA256-verified on device against the host hash, written with
+   `dd bs=4M seek=<chunk*512> conv=notrunc` to
+   `/dev/block/by-name/userdata` (sda39, 239,818,731,520 B), then
+   removed. Final readback
+   (`head -c 17179869184 userdata | sha256sum`) matches the image hash
+   above. Next: boot the `sweetusb=0` payload and photograph; expect
+   HFS+ root mount and launchd ignition, debug from there. (Android
+   data in `userdata` is destroyed; TWRP format can recreate an
+   Android filesystem there later if needed.)
 2. Fix `sweet_usb_probe`'s GCC `ml_io_map` fault properly (why the
    second `io_map` call aborts at far `0xfffffe8ff133c000` while the
    UFS register map succeeded) before re-enabling USB probing; until
