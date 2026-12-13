@@ -600,42 +600,54 @@ UFS diagnosis: the device is not initialized (2026-12-11/12):
   response), `response=0xFF` (byte 6) with `status=0` (byte 7), and the query
   opcode/idn echo at bytes 12/13 (`0x06 0x01`). `0xFF` is
   `QUERY_RESULT_GENERAL_FAILURE` (Linux `ufs.h`).
-- So byte 5 is right and the query is well formed, but the **device is already
-  initialized** on a warm boot (`flag=0`). In that state b4q answers
-  SET_FLAG with general failure. Unconditionally SETing, as Linux does during
-  host probe, is wrong here. Corrected sequence (shim and XNU): READ FLAG;
-  if it is already 0, skip SET entirely; only when it is 1 do SET and poll
-  until it clears.
-- Note the READ query also reads the value from bytes 20..23 of the response,
-  matching the QUERY response layout; here those bytes are zero, consistent
-  with flag 0.
+- The skip-SET build was flashed and photographed (`D:\b4q\b4q-ufs3.jpg`,
+  OCR in `ocr_ufs2_*.txt`). It printed `INIT read rc=0 flag=0` then
+  `already initialized`, then **TUR#0 `rc=4`** with `rsp=1 st=2`,
+  `dseg=0x14 len=0x12`, `key=2 asc=0x0402`; REQUEST SENSE returned
+  `70 00 02 ... 04 02` again. So flag 0 does NOT mean the LUN is ready: the
+  device still answers NOT READY / INITIALIZING COMMAND REQUIRED. Skipping
+  SET was wrong.
+- Linux and U-Boot both do `link_startup -> NOP OUT (verify_dev_init) ->
+  SET fDeviceInit -> poll`, and only then SCSI. Our shim skipped the NOP OUT
+  and used `next_tag()` tags (1,2,3...) in a single UTRL slot 0. Both are
+  deviations: the device-management tag must match the slot (tag 0), and the
+  NOP OUT is the "verify UTP is ready after reset" step. A query can round
+  trip while the LUN still reports 04/02, so query success does not prove the
+  UTP/LUN is ready.
+- New diagnostic sequence (shim): NOP OUT (UPIU 0x00, accept NOP IN 0x20),
+  READ flag, **TUR#0 before SET** (isolates the NOP OUT effect), then
+  SET fDeviceInit + poll, then TUR#1 and the read-only probe. All tags are 0.
+  Nothing aborts on a failed step so one boot reports every stage.
+- The response value of a QUERY is `utp_upiu_query.value` at bytes 20..23
+  (`scsi_bsg_ufs.h`, after the 12-byte header), so `gen32(raw+20)` is right.
 
 Diagnostic image for the next flash (`shim/out/shim-boot.img`, no payload):
 606,224 bytes, SHA256
-`f4994a32a5f2bdb0da093016a36acc25ba3492f7663d5b3feec00a2c097af9f6`;
+`42a5965151906a8a7c3cbb6ee7ba14f04404e01f2ded93181c1febd8db826543`;
 kernel `Image` 184,320 B, SHA256
-`3cb8b0ab07d97da44e84eab5817e778434c6fcc798ebaf07fbe43c298b899edb`;
+`031f17ddcb938aaf3626b6f83bdba64be41cad7b12e8e15d76048940f2631088`;
 DTB 410,493 B, boot header v2, `SEANDROIDENFORCE` footer, console scale 2.
-It prints the HCS/HCE/register words and the `INIT` handshake (read, and SET
-only if needed), then TUR#1 raw UPIU/sense, REQUEST SENSE(6), TUR#2,
-READ CAPACITY, READ(10) LBA 0-1, GPT and partitions, REPORT LUNS and TUR on
-LUNs 1..5. It holds the screen for 3 minutes and then resets (boot loop until
-recovery is booted).
+It prints the HCS/HCE/register words, then `INIT nop/read`, `TUR#0` (pre-SET),
+`set`/`poll`, `TUR#1`, REQUEST SENSE(6), TUR#2, READ CAPACITY, READ(10)
+LBA 0-1, GPT and partitions, REPORT LUNS and TUR on LUNs 1..5. It holds the
+screen for 3 minutes and then resets (boot loop until recovery is booted).
 
 Next, in order:
 
-1. Flash the rebuilt diagnostic shim and photograph it. Expected now:
-   `INIT read rc=0 flag=0` followed by `already initialized` (no SET), then
-   TUR#1 `rc=0` and `RDCAP`/`READ` returning `rc=0` with `EFI PART` in the
-   GPT line. If instead `flag=1`, expect `set rc=0` and a short poll; if the
-   poll times out with flag still 1, the next hypothesis is a UIC/link-state
-   difference left by ABL.
-2. Patch 0084 ports the same corrected sequence into `sweet_ufs_init()`: the
-   `fDeviceInit` read/skip-SET-if-ready handshake before the first TUR, sense
-   parsing (bytes 6/7, data segment length 10..11, sense length 32..33, sense
-   34..51) and one REQUEST SENSE/retry before `EIO`; HCS/HCE stay at 0x30/0x34.
-   Once the shim confirms it, rebuild via CI, repack the payload, flash, and
-   expect the next early-XNU stop or a "no root device" stop.
+1. Flash this NOP OUT / tag-0 image and photograph it. Two outcomes matter:
+   - `TUR#0 rc=0`: the NOP OUT (or tag 0) made the LUN ready; then SET is not
+     needed and the rest of the probe should read the GPT.
+   - `TUR#0 rc=4` but `set rc=0` and `poll n` small then `TUR#1 rc=0`: the SET
+     was required and now works, so the earlier 0xFF came from the missing
+     NOP/tag.
+   - `set rc=4` again (0xFF): SET is still rejected; then the next hypothesis
+     is a device/UFS power-mode or configuration difference, not the request
+     encoding.
+2. Once the shim proves the sequence, port NOP OUT + tag 0 + SET/poll into
+   `sweet_ufs.c` (patch 0084), rebuild via CI, repack the payload, flash, and
+   expect the next early-XNU stop or a "no root device" stop. 0084 already
+   parses sense (bytes 6/7, dseg 10..11, sense length 32..33, sense 34..51)
+   and retries once after REQUEST SENSE; HCS/HCE stay at 0x30/0x34.
 3. Install the iOS root into `userdata` and debug iOS.
 4. Port b4q SPMI/PMIC GPIO keys (PM8350 GPIO 6 vol-up, PMK8350 PON pwr/resin)
    and MAX77705 charger.

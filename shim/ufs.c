@@ -128,12 +128,6 @@ static uint32_t be32(const uint8_t *p)
 	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
 
-static uint8_t next_tag(void)
-{
-	static uint8_t tag;
-	return ++tag;
-}
-
 /*
  * Put one UPIU in transfer slot 0, ring the doorbell and wait for the host to
  * consume it and update the OCS. The MMU is off, so all memory is Device
@@ -193,7 +187,8 @@ static uint32_t run_slot0(uint32_t dw0, const uint8_t *upiu, unsigned upiu_len,
 		last.rc = 2;
 		return 2;
 	}
-	if (ucd.resp[0] != 0x21 && ucd.resp[0] != 0x36) {	/* COMMAND / QUERY response */
+	if (ucd.resp[0] != 0x20 && ucd.resp[0] != 0x21 && ucd.resp[0] != 0x36) {
+		/* 0x20 NOP IN, 0x21 COMMAND, 0x36 QUERY response */
 		last.rc = 3;
 		return 3;
 	}
@@ -215,7 +210,7 @@ static uint32_t scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *bu
 	upiu[0] = 0x01;				/* transaction type: COMMAND */
 	upiu[1] = len ? 0x40 : 0x00;		/* flags: R (data in) */
 	upiu[2] = lun;
-	upiu[3] = next_tag();
+	upiu[3] = 0;				/* task tag must match the UTRL slot (0) */
 	upiu[12] = len >> 24;
 	upiu[13] = len >> 16;
 	upiu[14] = len >> 8;
@@ -249,7 +244,7 @@ static uint32_t query_flag(uint8_t opcode, uint8_t idn, uint32_t *value)
 	zero(upiu, sizeof(upiu));
 	upiu[0] = 0x16;				/* transaction type: QUERY REQUEST */
 	upiu[2] = 0;				/* device management: LUN 0 */
-	upiu[3] = next_tag();
+	upiu[3] = 0;				/* task tag must match the UTRL slot (0) */
 	/* dword_1 is big-endian: UPIU_HEADER_DWORD(0, func, 0, 0) -> func at byte 5. */
 	upiu[5] = opcode == 0x05 ? 0x01 : 0x81;	/* standard read / write request */
 	upiu[12] = opcode;
@@ -264,6 +259,31 @@ static uint32_t query_flag(uint8_t opcode, uint8_t idn, uint32_t *value)
 	}
 	if (value)
 		*value = gen32(last.raw + 20);
+	return 0;
+}
+
+/*
+ * NOP OUT (device management): Linux ufshcd_verify_dev_init() sends this
+ * before fDeviceInit to confirm the device's UTP layer is ready after a
+ * reset. All-zero UPIU except the transaction type; the device answers NOP IN
+ * (0x20). Skipping it leaves the device answering SCSI with NOT READY /
+ * INITIALIZING COMMAND REQUIRED.
+ */
+static uint32_t nop_out(void)
+{
+	uint8_t upiu[32];
+
+	zero(upiu, sizeof(upiu));
+	upiu[0] = 0x00;				/* transaction type: NOP OUT */
+	upiu[3] = 0;				/* task tag = UTRL slot */
+
+	uint32_t rc = run_slot0((1u << 28) | (1u << 24), upiu, sizeof(upiu), 0, 0);
+	if (rc)
+		return rc;
+	if (last.raw[0] != 0x20 || last.resp || last.status) {
+		last.rc = 4;
+		return 4;
+	}
 	return 0;
 }
 
@@ -367,41 +387,41 @@ void test_ufs(void)
 	static const uint8_t tur[6] = { 0x00 };
 
 	/*
-	 * A device that is not yet initialized answers with CHECK CONDITION,
-	 * sense 2/04/02 (NOT READY, INITIALIZING COMMAND REQUIRED) until the
-	 * host sets fDeviceInit (flag 1) and waits for it to clear, like Linux
-	 * ufshcd_probe_hba(). But a warm reboot can leave it initialized
-	 * already (flag 0); in that state b4q rejects SET_FLAG with response
-	 * 0xFF (QUERY_RESULT_GENERAL_FAILURE), so only set when flag is 1.
+	 * Replicate Linux ufshcd_probe_hba() exactly for this diagnostic:
+	 * NOP OUT (verify UTP), then SET fDeviceInit (flag 1), then poll until
+	 * the device clears it. SCSI commands answer CHECK CONDITION, sense
+	 * 2/04/02 (NOT READY, INITIALIZING COMMAND REQUIRED) until then.
+	 * Every step is logged and a step failing does not abort, so one boot
+	 * shows whether NOP/tag 0 make SET succeed and whether TUR then works.
 	 */
+	rc = nop_out();
+	con_hex2("INIT", "nop rc=", rc, "type=", last.raw[0]);
+	if (rc)
+		dump_raw("NOP");
 	uint32_t flag = 0xffffffff;
 	rc = query_flag(0x05, 0x01, &flag);	/* READ FLAG fDeviceInit */
 	con_hex2("INIT", "read rc=", rc, "flag=", flag);
-	if (rc) {
+	if (rc)
 		dump_raw("INIT");
-		con_str("UFS", "device init read failed: stop");
-		return;
+	/* TUR before SET: did NOP OUT alone make the LUN ready? */
+	rc = scsi(0, tur, sizeof(tur), 0, 0, &ocs, &st);
+	con_hex2("TUR#0", "rc=", rc, "ocs/st=", ocs << 8 | st);
+	dump_last("TUR");
+	uint32_t qrc = query_flag(0x06, 0x01, 0);	/* SET FLAG fDeviceInit */
+	con_hex2("INIT", "set rc=", qrc, "x=", 0);
+	if (qrc)
+		dump_raw("SET");
+	uint32_t polls = 0;
+	for (polls = 0; !qrc && polls < 300; polls++) {
+		flag = 1;
+		qrc = query_flag(0x05, 0x01, &flag);
+		if (!qrc && !(flag & 1))
+			break;
+		delay_ms(5);
 	}
-	uint32_t qrc = 0, polls = 0;
-	if (flag & 1) {
-		qrc = query_flag(0x06, 0x01, 0);	/* SET FLAG fDeviceInit */
-		con_hex2("INIT", "set rc=", qrc, "x=", 0);
-		for (polls = 0; !qrc && polls < 300; polls++) {
-			flag = 1;
-			qrc = query_flag(0x05, 0x01, &flag);
-			if (!qrc && !(flag & 1))
-				break;
-			delay_ms(5);
-		}
-		con_hex2("INIT", "poll rc=", qrc, "n=", polls);
-	} else {
-		con_str("INIT", "already initialized");
-	}
-	if (qrc) {
+	con_hex2("INIT", "poll rc=", qrc, "n=", polls);
+	if (qrc)
 		dump_raw("INIT");
-		con_str("UFS", "device init failed: stop");
-		return;
-	}
 
 	/* TUR: the simplest command. Any status here is not about the CDB data. */
 	rc = scsi(0, tur, sizeof(tur), 0, 0, &ocs, &st);
