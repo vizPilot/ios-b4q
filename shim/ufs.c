@@ -25,6 +25,14 @@
 #define REG_UTRLDBR	0x58
 #define REG_UTRLCLR	0x5c
 #define REG_UTRLRSR	0x60
+#define REG_UECPA	0x38
+#define REG_UIC_COMMAND	0x90
+#define REG_UIC_COMMAND_ARG_1	0x94
+#define REG_UIC_COMMAND_ARG_2	0x98
+#define REG_UIC_COMMAND_ARG_3	0x9c
+
+#define IS_UIC_COMMAND_COMPL	(1u << 10)
+#define UIC_CMD_DME_LINK_STARTUP	0x16
 
 #define HCS_DP		(1u << 0)
 #define HCS_UTRLRDY	(1u << 1)
@@ -99,6 +107,14 @@ static void dump_raw(const char *tag)
 	con_hex2(tag, "a=", gen32(last.raw + 40), "b=", gen32(last.raw + 44));
 	con_hex2(tag, "c=", gen32(last.raw + 48), "d=", gen32(last.raw + 52));
 	con_hex2(tag, "e=", gen32(last.raw + 56), "f=", gen32(last.raw + 60));
+}
+
+/* First six dwords only: header, result and the query value at bytes 20..23. */
+static void dump_raw6(const char *tag)
+{
+	con_hex2(tag, "0=", gen32(last.raw + 0), "1=", gen32(last.raw + 4));
+	con_hex2(tag, "2=", gen32(last.raw + 8), "3=", gen32(last.raw + 12));
+	con_hex2(tag, "4=", gen32(last.raw + 16), "5=", gen32(last.raw + 20));
 }
 
 static uint64_t ticks(void)
@@ -287,6 +303,46 @@ static uint32_t nop_out(void)
 	return 0;
 }
 
+/*
+ * DME_LINK_STARTUP (UIC command 0x16): Linux always issues this after the
+ * handoff, before NOP OUT and fDeviceInit, even when ABL left the link up.
+ * Our earlier probes inherited ABL's link and could round-trip NOP/query
+ * UPIUs, but SET_FLAG was rejected with 0xFF and SCSI stayed at 2/04/02.
+ * Returns 0 on completion (result in *result), 1 on timeout.
+ */
+static uint32_t dme_link_startup(uint32_t *result, uint32_t *is_out)
+{
+	uint32_t is = ufs_rd(REG_IS);
+	ufs_wr(REG_IS, is);			/* clear stale completion bits */
+	ufs_wr(REG_UIC_COMMAND_ARG_1, 0);
+	ufs_wr(REG_UIC_COMMAND_ARG_2, 0);
+	ufs_wr(REG_UIC_COMMAND_ARG_3, 0);
+	__asm__ volatile("dsb sy" ::: "memory");
+	ufs_wr(REG_UIC_COMMAND, UIC_CMD_DME_LINK_STARTUP);
+
+	uint64_t start = ticks();
+	for (;;) {
+		is = ufs_rd(REG_IS);
+		if (is & IS_UIC_COMMAND_COMPL) {
+			*result = ufs_rd(REG_UIC_COMMAND_ARG_2) & 0xff;
+			*is_out = is;
+			ufs_wr(REG_IS, is);
+			break;
+		}
+		if (ticks() - start > 19200000) {	/* 1 s */
+			*result = 0xffffff;
+			*is_out = is;
+			return 1;
+		}
+	}
+	/* Wait until the lists are ready again after the link restart. */
+	start = ticks();
+	while ((ufs_rd(REG_HCS) & 0x0e) != 0x0e &&
+	       ticks() - start <= 19200000)
+		;
+	return 0;
+}
+
 static uint32_t read_blocks(uint32_t lba, uint32_t count, void *buf)
 {
 	uint8_t cdb[10] = { 0x28, 0, lba >> 24, lba >> 16, lba >> 8, lba, 0, count >> 8, count, 0 };
@@ -383,16 +439,35 @@ void test_ufs(void)
 		return;
 	}
 
+	/*
+	 * Linux does link startup before verify/complete-dev-init. Issue
+	 * DME_LINKSTARTUP on the inherited ABL link, then restore our list
+	 * programming in case the restart dropped the run/stop bit.
+	 */
+	uint32_t uic_res = 0xffffff, uic_is = 0;
+	uint32_t lrc = dme_link_startup(&uic_res, &uic_is);
+	con_hex2("UIC", "link rc=", lrc, "res=", uic_res);
+	con_hex2("UIC", "is=", uic_is, "hcs=", ufs_rd(REG_HCS));
+	con_hex2("UIC", "uecpa=", ufs_rd(REG_UECPA), "rsr=", ufs_rd(REG_UTRLRSR));
+	if (ufs_rd(REG_UTRLBA) != (uint32_t)list || ufs_rd(REG_UTRLBAU) != (uint32_t)(list >> 32) ||
+	    !(ufs_rd(REG_UTRLRSR) & 1)) {
+		ufs_wr(REG_UTRLBA, (uint32_t)list);
+		ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
+		ufs_wr(REG_UTRLRSR, 1);
+		con_str("UIC", "list restored");
+	}
+
 	uint32_t ocs = 0, st = 0, rc;
 	static const uint8_t tur[6] = { 0x00 };
 
 	/*
-	 * Replicate Linux ufshcd_probe_hba() exactly for this diagnostic:
-	 * NOP OUT (verify UTP), then SET fDeviceInit (flag 1), then poll until
-	 * the device clears it. SCSI commands answer CHECK CONDITION, sense
-	 * 2/04/02 (NOT READY, INITIALIZING COMMAND REQUIRED) until then.
-	 * Every step is logged and a step failing does not abort, so one boot
-	 * shows whether NOP/tag 0 make SET succeed and whether TUR then works.
+	 * Replicate Linux ufshcd_probe_hba() for this diagnostic: DME link
+	 * startup (above), NOP OUT (verify UTP), then SET fDeviceInit
+	 * (flag 1), then poll until the device clears it. SCSI commands
+	 * answer CHECK CONDITION, sense 2/04/02 (NOT READY, INITIALIZING
+	 * COMMAND REQUIRED) until then. Every step is logged and a step
+	 * failing does not abort, so one boot shows which stage fails.
+	 * (NOP/tag 0 alone were not enough on hardware: see NOTES.md.)
 	 */
 	rc = nop_out();
 	con_hex2("INIT", "nop rc=", rc, "type=", last.raw[0]);
@@ -401,8 +476,7 @@ void test_ufs(void)
 	uint32_t flag = 0xffffffff;
 	rc = query_flag(0x05, 0x01, &flag);	/* READ FLAG fDeviceInit */
 	con_hex2("INIT", "read rc=", rc, "flag=", flag);
-	if (rc)
-		dump_raw("INIT");
+	dump_raw6("RD");
 	/* TUR before SET: did NOP OUT alone make the LUN ready? */
 	rc = scsi(0, tur, sizeof(tur), 0, 0, &ocs, &st);
 	con_hex2("TUR#0", "rc=", rc, "ocs/st=", ocs << 8 | st);
