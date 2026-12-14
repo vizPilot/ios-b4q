@@ -812,7 +812,14 @@ TOUCH` correctly report not ported on b4q.
   IOCoreSurfaceRoot) whose user client logs each selector/trap once
   and returns zeroed success, so the next boot shows exactly what
   backboardd calls on the accelerator. Rendering stays CPU-side via
-  SweetFramebuffer/SweetSurface. Booted 22:12:52 with the
+  SweetFramebuffer/SweetSurface. CI run `49393089732` (patch 0086)
+  succeeded; kernel SHA256
+  `ef74d9edd7f7a4199dfb20e7389e54ab9c5b78fb39f5dd0f1bcd2c3e67e8d6b2`,
+  payload `shim-boot.img` SHA256
+  `d9f1abc55a53d4056b56b28c37f36694650d2dbf77e2a087b29de7c82f455090`
+  (lean cmdline as for the gear build, plus `sweetsample=-`).
+  Not yet flashed to `boot` (the HS-gear payload without the stub is
+  preserved as `shim/out/shim-boot-gear2.img`). Booted 22:12:52 with the
   HS-gear payload: Apple logo at **1m20s** again, still on the logo
   screen at 5 min (`D:\b4q\b4q-xnu-gear2.jpg`); the visible edge text
   is backboardd still `matching … IOProviderClass IOAcceleratorES …
