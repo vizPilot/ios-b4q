@@ -760,6 +760,18 @@ TOUCH` correctly report not ported on b4q.
   GUI with no text), UniPro gear-up to HS after link startup (Linux
   `ufshcd_tune_unipro_params`), and reading the persistent log tail
   (last 4,100 KiB of `userdata`) for phase timings.
+- UniPro HS gear-up proven in the shim (`e0c04ff`, photographed
+  `D:\b4q\b4q-gear.jpg`): DME_GET lanes rx/tx = 2/2, max HS gears
+  rx/tx = 4/4, all DME_SETs rc=0, `PA_PWRMODE` rc=0 with
+  `is=0x410` (UCCS|UPMS), `hcs=0x10f upmcrs=1`. A timed burst of
+  16 reads x 2 blocks dropped from **216 ms (PWM) to 4 ms (HS-G4)**
+  (~54x). Patch 0085 ports the same sequence into `sweet_ufs.c`
+  (`ufs_uic_exec`/`ufs_dme_get`/`ufs_dme_set`/`ufs_gear_up_hs`,
+  index `1e0a2219..96416253`), called after the TUR loop and before
+  `ufs_find_partition()`; on failure it logs and continues at PWM.
+  Next: CI-build the kernel with 0085, repack with the lean cmdline
+  (`serial=3`, no debug spam, `sweetsample=-`), flash `boot`, and time
+  the boot to SpringBoard against the ~12 min text-flood baseline.
 
 Next, in order:
 

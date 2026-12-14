@@ -1,0 +1,174 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 1e0a2219aede7710946ddca82b044ace4613ebfd..96416253103270300705af6de069f93ce440c4f5 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -82,7 +82,26 @@ extern void sweet_usb_probe(void);
+ #define HCS_UTMRLRDY    (1u << 2)
+ #define HCS_UICRDY      (1u << 3)
+ #define IS_UIC_COMMAND_COMPL (1u << 10)
++#define IS_UIC_POWER_MODE (1u << 4)
++#define UIC_CMD_DME_GET         0x01
++#define UIC_CMD_DME_SET         0x02
++#define UIC_CMD_DME_PEER_GET    0x03
+ #define UIC_CMD_DME_LINK_STARTUP 0x16
++/* UniPro PHY-adapter attributes for the HS gear-up (Linux unipro.h). */
++#define PA_CONNECTEDTXDATALANES 0x1561
++#define PA_TXGEAR               0x1568
++#define PA_TXTERMINATION        0x1569
++#define PA_HSSERIES             0x156A
++#define PA_PWRMODE              0x1571
++#define PA_ACTIVETXDATALANES    0x1560
++#define PA_ACTIVERXDATALANES    0x1580
++#define PA_CONNECTEDRXDATALANES 0x1581
++#define PA_RXGEAR               0x1583
++#define PA_RXTERMINATION        0x1584
++#define PA_MAXRXPWMGEAR         0x1586
++#define PA_MAXRXHSGEAR          0x1587
++#define PA_FAST_MODE            1
++#define PA_HS_MODE_B            2
+ #define CAP_64AS        (1u << 24)              /* 64-bit DMA addressing */
+ 
+ #define UFS_BLOCK       4096u
+@@ -259,6 +278,126 @@ ufs_dme_link_startup(void)
+ 	return 0;
+ }
+ 
++/*
++ * Generic UIC command: write args, issue, poll IS.UCCS (and IS.UPMS when
++ * wait_power, for PA_PWRMODE changes). Returns the UIC result code
++ * (ARG2 low byte), or ETIMEDOUT. ARG3 is returned via arg3_out if given.
++ */
++static int
++ufs_uic_exec(uint32_t cmd, uint32_t arg1, uint32_t arg2, uint32_t arg3,
++    uint32_t *arg3_out, uint32_t *is_out, bool wait_power)
++{
++	uint64_t deadline;
++	uint32_t is = ufs_rd(REG_IS);
++
++	ufs_wr(REG_IS, is);                     /* clear stale completion bits */
++	ufs_wr(REG_UIC_COMMAND_ARG_1, arg1);
++	ufs_wr(REG_UIC_COMMAND_ARG_2, arg2);
++	ufs_wr(REG_UIC_COMMAND_ARG_3, arg3);
++	__builtin_arm_dsb(0xf);
++	ufs_wr(REG_UIC_COMMAND, cmd);
++	nanoseconds_to_absolutetime(2ull * NSEC_PER_SEC, &deadline);
++	deadline += mach_absolute_time();
++	for (;;) {
++		is = ufs_rd(REG_IS);
++		if ((is & IS_UIC_COMMAND_COMPL) &&
++		    (!wait_power || (is & IS_UIC_POWER_MODE))) {
++			if (arg3_out) {
++				*arg3_out = ufs_rd(REG_UIC_COMMAND_ARG_3);
++			}
++			if (is_out) {
++				*is_out = is;
++			}
++			ufs_wr(REG_IS, is);
++			return (int)(ufs_rd(REG_UIC_COMMAND_ARG_2) & 0xff);
++		}
++		if (mach_absolute_time() > deadline) {
++			if (arg3_out) {
++				*arg3_out = ufs_rd(REG_UIC_COMMAND_ARG_3);
++			}
++			if (is_out) {
++				*is_out = is;
++			}
++			return ETIMEDOUT;
++		}
++		delay(100);
++	}
++}
++
++static int
++ufs_dme_get(uint32_t attr, bool peer, uint32_t *val)
++{
++	uint32_t v = 0;
++	int rc = ufs_uic_exec(peer ? UIC_CMD_DME_PEER_GET : UIC_CMD_DME_GET,
++	    attr << 16, 0, 0, &v, NULL, false);
++
++	if (!rc) {
++		*val = v;
++	}
++	return rc;
++}
++
++static int
++ufs_dme_set(uint32_t attr, uint32_t val, bool wait_power, uint32_t *is_out)
++{
++	return ufs_uic_exec(UIC_CMD_DME_SET, attr << 16, 0, val, NULL, is_out,
++	    wait_power);
++}
++
++/*
++ * Gear the UniPro link up to the maximum HS gear, as in Linux
++ * ufshcd_get_max_pwr_mode() + ufshcd_change_power_mode() (FAST_MODE =
++ * HS, PA_HS_MODE_B), after device init: read connected lanes and max
++ * RX/TX HS gears (local for RX, peer for TX), program
++ * gears/lanes/termination/HS series, then DME_SET PA_PWRMODE =
++ * FAST<<4 | FAST and wait for UIC_POWER_MODE. The link left by the
++ * reset + LINKSTARTUP runs at PWM-G1; on hardware in the bare-metal
++ * shim the same sequence (2 lanes, HS gear 4/4, UPMCRS=1) cut a timed
++ * 16x2-block read burst from 216 ms to 4 ms. Returns 0 on success;
++ * the caller logs and continues at PWM on failure.
++ */
++static int
++ufs_gear_up_hs(void)
++{
++	uint32_t lane_rx = 0, lane_tx = 0, gear_rx = 0, gear_tx = 0, is = 0;
++	int rc;
++
++	rc = ufs_dme_get(PA_CONNECTEDRXDATALANES, false, &lane_rx);
++	printf("SWEET UFS: PA lanes rx rc %d n %u\n", rc, lane_rx);
++	rc = ufs_dme_get(PA_CONNECTEDTXDATALANES, false, &lane_tx);
++	printf("SWEET UFS: PA lanes tx rc %d n %u\n", rc, lane_tx);
++	rc = ufs_dme_get(PA_MAXRXHSGEAR, false, &gear_rx);
++	if (!gear_rx) {
++		rc = ufs_dme_get(PA_MAXRXPWMGEAR, false, &gear_rx);
++	}
++	(void)ufs_dme_get(PA_MAXRXHSGEAR, true, &gear_tx);
++	if (!gear_tx) {
++		(void)ufs_dme_get(PA_MAXRXPWMGEAR, true, &gear_tx);
++	}
++	printf("SWEET UFS: PA max gears rx %u tx %u\n", gear_rx, gear_tx);
++	if (!lane_rx || !lane_tx || !gear_rx || !gear_tx) {
++		return EIO;
++	}
++	int first = 0;
++#define UFS_DMESET(attr, val) do { \
++	int r_ = ufs_dme_set(attr, val, false, NULL); \
++	if (!first) { first = r_; } \
++} while (0)
++	UFS_DMESET(PA_RXGEAR, gear_rx);
++	UFS_DMESET(PA_ACTIVERXDATALANES, lane_rx);
++	UFS_DMESET(PA_RXTERMINATION, 1);
++	UFS_DMESET(PA_TXGEAR, gear_tx);
++	UFS_DMESET(PA_ACTIVETXDATALANES, lane_tx);
++	UFS_DMESET(PA_TXTERMINATION, 1);
++	UFS_DMESET(PA_HSSERIES, PA_HS_MODE_B);
++#undef UFS_DMESET
++	printf("SWEET UFS: PA gear sets rc %d\n", first);
++	rc = ufs_dme_set(PA_PWRMODE, (PA_FAST_MODE << 4) | PA_FAST_MODE, true, &is);
++	printf("SWEET UFS: PA pwrmode rc %d is 0x%x hcs 0x%x upmcrs %u\n",
++	    rc, is, ufs_rd(REG_HCS), (ufs_rd(REG_HCS) >> 8) & 7);
++	return rc ? rc : first;
++}
++
+ /*
+  * Submit the UPIU already built in ucd->cmd (upiu_len bytes) in slot 0, with
+  * len data bytes to/from the bounce buffer (to the device when write is set).
+@@ -913,6 +1052,15 @@ sweet_ufs_init(void)
+ 		for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
+ 		}
+ 	}
++	if (!error) {
++		/*
++		 * Gear up to max HS before heavy I/O (mount + launchd). On
++		 * failure keep going at PWM: reads still work, just slowly.
++		 */
++		int gear_error = ufs_gear_up_hs();
++		printf("SWEET UFS: gear-up: %d (continuing at current gear on failure)\n",
++		    gear_error);
++	}
+ 	if (!error) {
+ 		error = ufs_find_partition(want);
+ 	}
