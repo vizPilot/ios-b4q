@@ -1,0 +1,13 @@
+diff --git a/iokit/Kernel/arm/SweetAccelerator.cpp b/iokit/Kernel/arm/SweetAccelerator.cpp
+index eb2490d771c444b01898856ce8d2cf24b234185e..2689cdc4cb95257a7912e6c5ba4f20bb8bbded81 100644
+--- a/iokit/Kernel/arm/SweetAccelerator.cpp
++++ b/iokit/Kernel/arm/SweetAccelerator.cpp
+@@ -11,6 +11,8 @@
+  * next iteration can implement whatever backboardd actually calls.
+  * Rendering stays on the CPU through SweetFramebuffer/SweetSurface.
+  */
++#include <pexpert/arm64/board_config.h>
++
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>

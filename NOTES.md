@@ -819,7 +819,14 @@ TOUCH` correctly report not ported on b4q.
   `d9f1abc55a53d4056b56b28c37f36694650d2dbf77e2a087b29de7c82f455090`
   (lean cmdline as for the gear build, plus `sweetsample=-`).
   Not yet flashed to `boot` (the HS-gear payload without the stub is
-  preserved as `shim/out/shim-boot-gear2.img`). Booted 22:12:52 with the
+  preserved as `shim/out/shim-boot-gear2.img`). First flash of that
+  payload: still on the logo at 3m40s, and the extracted log tail
+  shows `Couldn't alloc class "IOAcceleratorES"` with zero
+  `SWEET ACC` lines: the stub TU compiled empty because its
+  `#if defined(SWEET)` guard ran before any include of
+  `<pexpert/arm64/board_config.h>` (which defines SWEET, as
+  SweetSurface.h does). Patch 0087 adds that include; the personality
+  was already present in the kernel, only the TU was missing. Booted 22:12:52 with the
   HS-gear payload: Apple logo at **1m20s** again, still on the logo
   screen at 5 min (`D:\b4q\b4q-xnu-gear2.jpg`); the visible edge text
   is backboardd still `matching … IOProviderClass IOAcceleratorES …
