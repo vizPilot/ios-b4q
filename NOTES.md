@@ -826,7 +826,12 @@ TOUCH` correctly report not ported on b4q.
   `#if defined(SWEET)` guard ran before any include of
   `<pexpert/arm64/board_config.h>` (which defines SWEET, as
   SweetSurface.h does). Patch 0087 adds that include; the personality
-  was already present in the kernel, only the TU was missing. CI run
+  was already present in the kernel, only the TU was missing. With
+  the fixed stub flashed, backboardd matches `IOAcceleratorES`
+  (1 found) but never opens it, and keeps polling
+  `IOProviderClass = AGXAccelerator -> none` (extracted log tail):
+  patch 0088 adds an `AGXAccelerator` subclass stub service on the
+  same user client. CI run
   `49399286187` success; kernel SHA256
   `c112303d8d11697afdc4b05e16eb82f5cc5d28afa89a37bee58713ecacd08b89`
   (verified `SWEET ACC` strings now present in the binary);

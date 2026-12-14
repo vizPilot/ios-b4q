@@ -1,0 +1,51 @@
+diff --git a/iokit/Kernel/arm/SweetAccelerator.cpp b/iokit/Kernel/arm/SweetAccelerator.cpp
+index 2689cdc4cb95257a7912e6c5ba4f20bb8bbded81..662440add5c36e5b67e81fa69299c1b341d1a174 100644
+--- a/iokit/Kernel/arm/SweetAccelerator.cpp
++++ b/iokit/Kernel/arm/SweetAccelerator.cpp
+@@ -41,6 +41,30 @@ IOAcceleratorES::start(IOService *provider)
+ 	return true;
+ }
+ 
++/*
++ * AGXAccelerator subclass: backboardd also matches IOProviderClass
++ * AGXAccelerator (the real Apple GPU service class) and kept polling
++ * while only the base IOAcceleratorES stub existed.
++ */
++class AGXAccelerator : public IOAcceleratorES {
++	OSDeclareDefaultStructors(AGXAccelerator);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AGXAccelerator, IOAcceleratorES);
++
++bool
++AGXAccelerator::start(IOService *provider)
++{
++	if (!IOAcceleratorES::start(provider)) {
++		return false;
++	}
++	IOLog("SWEET ACC: AGXAccelerator registered\n");
++	return true;
++}
++
+ class IOAcceleratorESUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOAcceleratorESUserClient);
+ 
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 612abb7fc4d0a73106540d78cdaac2e7168c10dd..c958f8cc682b082c9f27de319adaa68e20ef804e 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -68,6 +68,11 @@ const char * gIOKernelConfigTables =
+     "     'IOMatchCategory' = IOAcceleratorES;"
+     "   },"
+     "   {"
++    "     'IOClass'         = AGXAccelerator;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AGXAccelerator;"
++    "   },"
++    "   {"
+     "     'IOClass'         = AppleCLCD;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'sweet,display';"
