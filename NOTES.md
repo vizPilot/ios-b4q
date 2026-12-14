@@ -772,6 +772,16 @@ TOUCH` correctly report not ported on b4q.
   Next: CI-build the kernel with 0085, repack with the lean cmdline
   (`serial=3`, no debug spam, `sweetsample=-`), flash `boot`, and time
   the boot to SpringBoard against the ~12 min text-flood baseline.
+  Done (2026-12-13): CI run `49185090204` success;
+  `kernel.development.sweet` SHA256
+  `2cac252e0b1f2ad2a2787c0de4e2132e4f24e744ad703991e9573914fea1d7e2`;
+  `payload.bin` SHA256
+  `8f27a18a207537708f92aaba5d2407879340e505f23036c976f16dff705c6d48`;
+  `shim-boot.img` (17,199,120 B) SHA256
+  `44b3213844a7b5a05a1c422f710d02c455ad58026c7571a29860cbe8b7944a6f`.
+  Not yet flashed (**boot** currently holds the gear diagnostic; the
+  previous payloads are preserved as `shim-boot-lean1.img` /
+  `shim-boot-gear.img` in `shim/out/`).
 
 Next, in order:
 
