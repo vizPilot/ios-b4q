@@ -803,7 +803,14 @@ TOUCH` correctly report not ported on b4q.
   re-split into 8x2 GiB parts): `D:\b4q\ios16-root.img` SHA256
   `bd088b6320130e54f9824c610ce19d2c761eac0536f94123a8c322607875987d`.
   Reflashed to `userdata` by the same verified 8-chunk method;
-  final 16 GiB readback matches that hash.
+  final 16 GiB readback matches that hash. Booted 22:12:52 with the
+  HS-gear payload: Apple logo at **1m20s** again, still on the logo
+  screen at 5 min (`D:\b4q\b4q-xnu-gear2.jpg`); the visible edge text
+  is backboardd still `matching … IOProviderClass IOAcceleratorES …
+  -> none`: with no GPU driver registered, backboardd waits for an
+  accelerator service that never appears. Next step is a stub/minimal
+  `IOAcceleratorES` provider (or finding what backboardd actually
+  requires from it), then re-time to the home screen.
 
 Next, in order:
 
