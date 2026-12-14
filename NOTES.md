@@ -802,7 +802,8 @@ TOUCH` correctly report not ported on b4q.
   jobs (4 removed on the mounted image). Retweaked image (fsck OK,
   re-split into 8x2 GiB parts): `D:\b4q\ios16-root.img` SHA256
   `bd088b6320130e54f9824c610ce19d2c761eac0536f94123a8c322607875987d`.
-  Not yet reflashed to `userdata`.
+  Reflashed to `userdata` by the same verified 8-chunk method;
+  final 16 GiB readback matches that hash.
 
 Next, in order:
 
