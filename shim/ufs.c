@@ -36,7 +36,28 @@
 #define REG_UIC_COMMAND_ARG_3	0x9c
 
 #define IS_UIC_COMMAND_COMPL	(1u << 10)
+#define IS_UIC_POWER_MODE	(1u << 4)
+#define UIC_CMD_DME_GET		0x01
+#define UIC_CMD_DME_SET		0x02
+#define UIC_CMD_DME_PEER_GET	0x03
 #define UIC_CMD_DME_LINK_STARTUP	0x16
+
+/* UniPro PHY-adapter attributes used for the HS gear-up (Linux unipro.h). */
+#define PA_CONNECTEDTXDATALANES	0x1561
+#define PA_TXGEAR		0x1568
+#define PA_TXPWRMODE		0x1563
+#define PA_TXTERMINATION	0x1569
+#define PA_HSSERIES		0x156A
+#define PA_PWRMODE		0x1571
+#define PA_ACTIVETXDATALANES	0x1560
+#define PA_ACTIVERXDATALANES	0x1580
+#define PA_CONNECTEDRXDATALANES	0x1581
+#define PA_RXGEAR		0x1583
+#define PA_RXTERMINATION	0x1584
+#define PA_MAXRXPWMGEAR		0x1586
+#define PA_MAXRXHSGEAR		0x1587
+#define PA_FAST_MODE		1
+#define PA_HS_MODE_B		2
 
 #define HCS_DP		(1u << 0)
 #define HCS_UTRLRDY	(1u << 1)
@@ -347,6 +368,104 @@ static uint32_t dme_link_startup(uint32_t *result, uint32_t *is_out)
 }
 
 /*
+ * Generic UIC command: write args, issue, poll IS.UCCS (and IS.UPMS when
+ * wait_power, for PA_PWRMODE changes). Returns the UIC result code
+ * (ARG2 low byte), or 0xff on timeout. ARG3 is returned via arg3_out.
+ */
+static uint32_t uic_exec(uint32_t cmd, uint32_t arg1, uint32_t arg2, uint32_t arg3,
+    uint32_t *arg3_out, uint32_t *is_out, int wait_power)
+{
+	uint32_t is = ufs_rd(REG_IS);
+	ufs_wr(REG_IS, is);
+	ufs_wr(REG_UIC_COMMAND_ARG_1, arg1);
+	ufs_wr(REG_UIC_COMMAND_ARG_2, arg2);
+	ufs_wr(REG_UIC_COMMAND_ARG_3, arg3);
+	__asm__ volatile("dsb sy" ::: "memory");
+	ufs_wr(REG_UIC_COMMAND, cmd);
+	uint64_t start = ticks();
+	for (;;) {
+		is = ufs_rd(REG_IS);
+		if ((is & IS_UIC_COMMAND_COMPL) &&
+		    (!wait_power || (is & IS_UIC_POWER_MODE))) {
+			uint32_t res = ufs_rd(REG_UIC_COMMAND_ARG_2) & 0xff;
+			if (arg3_out)
+				*arg3_out = ufs_rd(REG_UIC_COMMAND_ARG_3);
+			if (is_out)
+				*is_out = is;
+			ufs_wr(REG_IS, is);
+			return res;
+		}
+		if (ticks() - start > 19200000 * 2) {	/* 2 s */
+			if (arg3_out)
+				*arg3_out = ufs_rd(REG_UIC_COMMAND_ARG_3);
+			if (is_out)
+				*is_out = is;
+			return 0xff;
+		}
+	}
+}
+
+static uint32_t dme_get(uint32_t attr, int peer, uint32_t *val)
+{
+	uint32_t v = 0, is = 0;
+	uint32_t rc = uic_exec(peer ? UIC_CMD_DME_PEER_GET : UIC_CMD_DME_GET,
+	    attr << 16, 0, 0, &v, &is, 0);
+	if (!rc)
+		*val = v;
+	return rc;
+}
+
+static uint32_t dme_set(uint32_t attr, uint32_t val, int wait_power, uint32_t *is_out)
+{
+	return uic_exec(UIC_CMD_DME_SET, attr << 16, 0, val, 0, is_out, wait_power);
+}
+
+/*
+ * Gear the UniPro link up to the maximum HS gear, as in Linux
+ * ufshcd_get_max_pwr_mode() + ufshcd_change_power_mode() (FAST_MODE =
+ * HS, PA_HS_MODE_B): read connected lanes and max RX/TX HS gears
+ * (local for RX, peer for TX), program gears/lanes/termination/HS
+ * series, then DME_SET PA_PWRMODE = FAST<<4 | FAST and wait for
+ * UIC_POWER_MODE. The inherited ABL link runs at PWM-G1; HS gearing is
+ * what Android's kernel does before heavy I/O. Returns 0 on success.
+ */
+static uint32_t gear_up_hs(void)
+{
+	uint32_t lane_rx = 0, lane_tx = 0, gear_rx = 0, gear_tx = 0, is = 0, rc;
+
+	rc = dme_get(PA_CONNECTEDRXDATALANES, 0, &lane_rx);
+	con_hex2("PA", "lanerx rc=", rc, "n=", lane_rx);
+	rc = dme_get(PA_CONNECTEDTXDATALANES, 0, &lane_tx);
+	con_hex2("PA", "lanetx rc=", rc, "n=", lane_tx);
+	rc = dme_get(PA_MAXRXHSGEAR, 0, &gear_rx);
+	if (!gear_rx)
+		rc = dme_get(PA_MAXRXPWMGEAR, 0, &gear_rx);
+	(void)dme_get(PA_MAXRXHSGEAR, 1, &gear_tx);
+	if (!gear_tx)
+		(void)dme_get(PA_MAXRXPWMGEAR, 1, &gear_tx);
+	con_hex2("PA", "maxrx=", gear_rx, "maxtx=", gear_tx);
+	if (!lane_rx || !lane_tx || !gear_rx || !gear_tx)
+		return 1;
+
+	uint32_t first = 0;
+#define DMESET(attr, val) do { uint32_t r_ = dme_set(attr, val, 0, 0); if (!first) first = r_; } while (0)
+	DMESET(PA_RXGEAR, gear_rx);
+	DMESET(PA_ACTIVERXDATALANES, lane_rx);
+	DMESET(PA_RXTERMINATION, 1);
+	DMESET(PA_TXGEAR, gear_tx);
+	DMESET(PA_ACTIVETXDATALANES, lane_tx);
+	DMESET(PA_TXTERMINATION, 1);
+	DMESET(PA_HSSERIES, PA_HS_MODE_B);
+#undef DMESET
+	con_hex2("PA", "sets rc=", first, "x=", 0);
+
+	rc = dme_set(PA_PWRMODE, (PA_FAST_MODE << 4) | PA_FAST_MODE, 1, &is);
+	con_hex2("PA", "pwrmode rc=", rc, "is=", is);
+	con_hex2("PA", "hcs=", ufs_rd(REG_HCS), "upmcrs=", (ufs_rd(REG_HCS) >> 8) & 7);
+	return rc;
+}
+
+/*
  * Host reset by HCE toggle, as in Linux ufshcd_hba_enable(): stop the
  * lists, disable interrupts, HCE 1->0->1 and wait for UICCOMMANDRDY.
  * ABL left the controller enabled with a live link; issuing
@@ -545,6 +664,28 @@ void test_ufs(void)
 	rc = scsi(0, tur, sizeof(tur), 0, 0, &ocs, &st);
 	con_hex2("TUR#2", "rc=", rc, "ocs/st=", ocs << 8 | st);
 	dump_last("TUR2");
+
+	/*
+	 * Time 16 reads of 2 blocks at the inherited (PWM) gear, gear the
+	 * link up to max HS, then time the same reads again. This is the
+	 * measurement that decides whether to port the gear-up to XNU.
+	 */
+	{
+		uint64_t t0 = ticks();
+		uint32_t trc = 0;
+		for (int k = 0; k < 16 && !trc; k++)
+			trc = read_blocks(2, 2, data);
+		con_hex2("TIM", "pre rc=", trc, "ms=", (uint32_t)((ticks() - t0) / 19200));
+	}
+	rc = gear_up_hs();
+	con_hex2("PA", "gearup rc=", rc, "x=", 0);
+	{
+		uint64_t t0 = ticks();
+		uint32_t trc = 0;
+		for (int k = 0; k < 16 && !trc; k++)
+			trc = read_blocks(2, 2, data);
+		con_hex2("TIM", "post rc=", trc, "ms=", (uint32_t)((ticks() - t0) / 19200));
+	}
 
 	static const uint8_t cap10[10] = { 0x25 };	/* READ CAPACITY(10) */
 	rc = scsi(0, cap10, sizeof(cap10), data, 8, &ocs, &st);
