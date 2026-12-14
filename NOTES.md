@@ -790,7 +790,19 @@ TOUCH` correctly report not ported on b4q.
   at that moment. Next: give this boot several minutes to reach the
   GUI; if it stays on the logo, extract the persistent log tail
   (last 4,100 KiB of `userdata`) from TWRP for phase timings and the
-  backboardd error loop.
+  backboardd error loop. Done at 6 min on the logo: the extracted log
+  tail (`D:\b4q\logtail.bin`, last 9 MiB via `dd bs=1M
+  skip=228700`) shows display swaps working (backboardd created
+  1125x2436 surfaces, `SWEET FB: swap … layer 0`, SpringBoard AKS
+  calls rc=0), then an endless relaunch loop
+  `exec xpcproxy / exec fairplayd.H2 / exec xpcproxy / exec
+  bluetoothd` filling the tail — those daemons crash-loop without
+  their hardware/SEP services. `tools/sweet-root-tweaks.py` now also
+  removes `com.apple.bluetooth*` and `com.apple.fairplay*` launchd
+  jobs (4 removed on the mounted image). Retweaked image (fsck OK,
+  re-split into 8x2 GiB parts): `D:\b4q\ios16-root.img` SHA256
+  `bd088b6320130e54f9824c610ce19d2c761eac0536f94123a8c322607875987d`.
+  Not yet reflashed to `userdata`.
 
 Next, in order:
 

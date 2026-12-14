@@ -10,8 +10,10 @@ turned the plain mkiosroot.sh output into the images that reach the home
 screen (image versions v8-v14 in NOTES.md):
 
   launchd.plist   _PanicOnCrash -> _PanicOnCrasX (a crashing daemon must not
-                  panic the system); CommCenter jobs removed (no baseband: it
-                  crash-loops and Setup blocks on its CoreTelephony XPC)
+                  panic the system); CommCenter, bluetoothd/bluetooth* and
+                  fairplayd* jobs removed (no baseband/BT/FairPlay hardware
+                  on b4q: they crash-loop, flood the log with exec/CPU-wake
+                  violations, and Setup blocks on CoreTelephony XPC)
   containers      /private/var/containers/{Bundle,Data/System,Shared/SystemGroup,Temp}
                   (on iOS they live on the data volume)
   migration       LastSystemVersion so DataMigration does not run for an hour
@@ -64,11 +66,16 @@ def launchd(root):
         if '_PanicOnCrash' in job:
             job['_PanicOnCrasX'] = job.pop('_PanicOnCrash')
             renamed += 1
-    removed = [k for k, j in jobs.items() if j.get('Label') == 'com.apple.CommCenter']
+    def dropped(job):
+        label = str(job.get('Label', ''))
+        return (label == 'com.apple.CommCenter' or
+                label.startswith(('com.apple.bluetooth', 'com.apple.fairplay')))
+    removed = [k for k, j in jobs.items() if dropped(j)]
+    removed_labels = sorted(str(jobs[k].get('Label', k)) for k in removed)
     for k in removed:
         del jobs[k]
     save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
-    print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} CommCenter jobs removed')
+    print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} jobs removed {removed_labels}')
 
 
 def containers(root):
