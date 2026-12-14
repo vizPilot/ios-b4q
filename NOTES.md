@@ -735,6 +735,31 @@ unknown Volume Signature: ac83`, `hfs_mountfs returned error=22`,
 `cannot mount root, errno = 19` (mount(2) and mount(3)); the kernel
 continues into MAC/AMFI/HFS init afterwards. `SWEET KEYS`/`SWEET
 TOUCH` correctly report not ported on b4q.
+- With the iOS root flashed (previous bullet), leaner cmdlines were
+  tried to speed the perceived boot. Removing `debug=0xc` and
+  `-enable_kprintf_spam` (image `3a113dd1…`) still prints continuously.
+  Removing `serial=3` as well (`150f8ca3…`) freezes the screen at
+  `SWEET EARLY 20: kprintf startup complete`: without
+  `SERIALMODE_OUTPUT`, `arm_init` leaves console output disabled
+  after the early framebuffer console is turned off, so the kernel may
+  continue silently but nothing is visible. Removing `-noprogress`
+  instead (`b85ffb87…`, plus `sweetsample=-` to silence the SWEET
+  sampler) does not hide the text either (`sweetfb_noconsole=1` keeps
+  the framebuffer console; no logo/progress appears). A photograph at
+  3m30s after reboot (`D:\b4q\b4q-xnu-root2.jpg`) shows launchd alive:
+  `SWEET AKS: keybagd sel 0 … -> 0x0`, `exec SpringBoard`,
+  `com.apple.xpc.launchd … (boot) <Notice>: Early boot complete.
+  Continuing system boot.`, then a flood of `exec xpcproxy`. The
+  earlier lean1 boot at ~12 min (`D:\b4q\b4q-ios-real.jpg`) is full of
+  `send_resource_violation (CPU wakes, …) error 0x10000004` per exec
+  and SMP samples of a spinning `SpringBoard[271]`/`backboardd[1571]`.
+  So userspace ignites and mounts root, but service startup is slow
+  and backboardd/SpringBoard appear to spin (display/touch/GPU absent);
+  console rendering is only part of the cost. Next acceleration
+  candidates: silent-console timing test (no `serial=3`, wait for the
+  GUI with no text), UniPro gear-up to HS after link startup (Linux
+  `ufshcd_tune_unipro_params`), and reading the persistent log tail
+  (last 4,100 KiB of `userdata`) for phase timings.
 
 Next, in order:
 
