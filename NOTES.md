@@ -831,7 +831,11 @@ TOUCH` correctly report not ported on b4q.
   (1 found) but never opens it, and keeps polling
   `IOProviderClass = AGXAccelerator -> none` (extracted log tail):
   patch 0088 adds an `AGXAccelerator` subclass stub service on the
-  same user client. CI run
+  same user client. CI run `49408543591` success; kernel SHA256
+  `1ed81c0cb9a5e5762a215390556fbe597fc97c688899bd0d696d751eac285899`;
+  `shim-boot.img` SHA256
+  `f3d93f0bd0e61995e91b1e3773ed4901cec7630d6ee49c06fe426ec68b4d5af0`.
+  CI run
   `49399286187` success; kernel SHA256
   `c112303d8d11697afdc4b05e16eb82f5cc5d28afa89a37bee58713ecacd08b89`
   (verified `SWEET ACC` strings now present in the binary);
