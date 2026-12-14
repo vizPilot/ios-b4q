@@ -1,0 +1,70 @@
+diff --git a/iokit/Kernel/arm/SweetAccelerator.cpp b/iokit/Kernel/arm/SweetAccelerator.cpp
+index 662440add5c36e5b67e81fa69299c1b341d1a174..4878a1430909323314092b3e02eb6bb383f7b581 100644
+--- a/iokit/Kernel/arm/SweetAccelerator.cpp
++++ b/iokit/Kernel/arm/SweetAccelerator.cpp
+@@ -25,6 +25,9 @@ class IOAcceleratorES : public IOService {
+ 
+ public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	bool terminate(IOOptionBits options) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
+ };
+ 
+ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+@@ -36,11 +39,35 @@ IOAcceleratorES::start(IOService *provider)
+ 		return false;
+ 	}
+ 	setProperty(kIOUserClientClassKey, "IOAcceleratorESUserClient");
++	/* Keep minimal properties; avoid advertising a real Metal plugin. */
++	setProperty("IOAccelIndex", (unsigned long long)0, 32);
+ 	registerService();
+-	IOLog("SWEET ACC: IOAcceleratorES registered\n");
++	IOLog("SWEET ACC: %s registered\n", getMetaClass()->getClassName());
+ 	return true;
+ }
+ 
++void
++IOAcceleratorES::stop(IOService *provider)
++{
++	IOLog("SWEET ACC: %s stop\n", getMetaClass()->getClassName());
++	IOService::stop(provider);
++}
++
++bool
++IOAcceleratorES::terminate(IOOptionBits options)
++{
++	IOLog("SWEET ACC: %s terminate options=0x%x\n",
++	    getMetaClass()->getClassName(), (unsigned)options);
++	return IOService::terminate(options);
++}
++
++void
++IOAcceleratorES::free(void)
++{
++	IOLog("SWEET ACC: %s free\n", getMetaClass()->getClassName());
++	IOService::free();
++}
++
+ /*
+  * AGXAccelerator subclass: backboardd also matches IOProviderClass
+  * AGXAccelerator (the real Apple GPU service class) and kept polling
+@@ -61,7 +88,7 @@ AGXAccelerator::start(IOService *provider)
+ 	if (!IOAcceleratorES::start(provider)) {
+ 		return false;
+ 	}
+-	IOLog("SWEET ACC: AGXAccelerator registered\n");
++	/* start() already logged registration with the real class name. */
+ 	return true;
+ }
+ 
+@@ -114,6 +141,9 @@ IOAcceleratorESUserClient::initWithTask(task_t owningTask, void *securityID,
+ IOReturn
+ IOAcceleratorESUserClient::clientClose()
+ {
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	IOLog("SWEET ACC: %s clientClose\n", name);
+ 	return kIOReturnSuccess;
+ }
+ 

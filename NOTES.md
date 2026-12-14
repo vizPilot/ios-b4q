@@ -835,7 +835,13 @@ TOUCH` correctly report not ported on b4q.
   `1ed81c0cb9a5e5762a215390556fbe597fc97c688899bd0d696d751eac285899`;
   `shim-boot.img` SHA256
   `f3d93f0bd0e61995e91b1e3773ed4901cec7630d6ee49c06fe426ec68b4d5af0`.
-  CI run
+  Booted (logo ~48s) but stalled on the boot UI at 4 min
+  (`D:\b4q\b4q-xnu-agx.jpg`); logtail5 shows AGXAccelerator matched
+  and opened by backboardd (type 1) with selectors 2/0/4/33 answered
+  (zeroed) then both AGX/IOAcceleratorES disappeared from matching
+  (`-> none`) while FB swaps/SpringBoard continued. Patch 0089 adds
+  lifecycle logging (stop/terminate/free/clientClose) and minimal
+  properties to diagnose the disappearance. CI run
   `49399286187` success; kernel SHA256
   `c112303d8d11697afdc4b05e16eb82f5cc5d28afa89a37bee58713ecacd08b89`
   (verified `SWEET ACC` strings now present in the binary);
