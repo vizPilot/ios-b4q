@@ -779,9 +779,18 @@ TOUCH` correctly report not ported on b4q.
   `8f27a18a207537708f92aaba5d2407879340e505f23036c976f16dff705c6d48`;
   `shim-boot.img` (17,199,120 B) SHA256
   `44b3213844a7b5a05a1c422f710d02c455ad58026c7571a29860cbe8b7944a6f`.
-  Not yet flashed (**boot** currently holds the gear diagnostic; the
-  previous payloads are preserved as `shim-boot-lean1.img` /
-  `shim-boot-gear.img` in `shim/out/`).
+  Flashed to `boot` (readback verified) and booted 2026-12-13
+  21:38:37: **the Apple logo appeared at 1m22s after reboot**
+  (photographed `D:\b4q\b4q-xnu-gear.jpg`), versus >12 min of text
+  flood without reaching the logo/PWM gear. At the photograph the boot
+  was still in progress at the logo screen, with one-time
+  `SWEET SURF: backboardd sel/trap` IOSurface logs and repeated
+  backboardd `path IOD… product` lines at the screen edges: userspace
+  is in display bring-up (backboardd/SpringBoard), no home screen yet
+  at that moment. Next: give this boot several minutes to reach the
+  GUI; if it stays on the logo, extract the persistent log tail
+  (last 4,100 KiB of `userdata`) from TWRP for phase timings and the
+  backboardd error loop.
 
 Next, in order:
 
