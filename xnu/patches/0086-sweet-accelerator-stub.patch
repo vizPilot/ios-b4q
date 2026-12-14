@@ -1,0 +1,155 @@
+diff --git a/iokit/Kernel/arm/SweetAccelerator.cpp b/iokit/Kernel/arm/SweetAccelerator.cpp
+new file mode 100755
+index 0000000000000000000000000000000000000000..eb2490d771c444b01898856ce8d2cf24b234185e
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetAccelerator.cpp
+@@ -0,0 +1,121 @@
++/*
++ * Built-in IOAcceleratorES stub for SWEET on b4q.
++ *
++ * b4q has an Adreno GPU, for which there is no Apple driver in XNU, so
++ * nothing registers the IOAcceleratorES service that backboardd waits
++ * for (its IOService matching on IOProviderClass IOAcceleratorES /
++ * IOAcceleratorESLegacy kept returning none, and SpringBoard stayed on
++ * the boot logo). This minimal service exists so that matching
++ * succeeds; its user client accepts every external method with zeroed
++ * outputs and logs each selector (and mach trap index) once, so the
++ * next iteration can implement whatever backboardd actually calls.
++ * Rendering stays on the CPU through SweetFramebuffer/SweetSurface.
++ */
++#if defined(SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <sys/proc.h>
++
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
++bool
++IOAcceleratorES::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "IOAcceleratorESUserClient");
++	registerService();
++	IOLog("SWEET ACC: IOAcceleratorES registered\n");
++	return true;
++}
++
++class IOAcceleratorESUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IOAcceleratorESUserClient);
++
++	task_t fTask;
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose() APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP,
++	    UInt32 index) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOAcceleratorESUserClient, IOUserClient);
++
++static uint64_t sweet_acc_logged;	/* selectors/traps already logged (< 64) */
++
++static void
++sweet_acc_log_once(const char *what, uint32_t n, const char *extra)
++{
++	uint32_t bit = (what[0] == 't' ? 48 : 0) + n;
++	if (bit >= 64 || (sweet_acc_logged & (1ULL << bit))) {
++		return;
++	}
++	sweet_acc_logged |= 1ULL << bit;
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	IOLog("SWEET ACC: %s %s %u%s\n", name, what, n, extra);
++}
++
++bool
++IOAcceleratorESUserClient::initWithTask(task_t owningTask, void *securityID,
++    UInt32 type)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fTask = owningTask;
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	IOLog("SWEET ACC: %s open type %u\n", name, type);
++	return true;
++}
++
++IOReturn
++IOAcceleratorESUserClient::clientClose()
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOAcceleratorESUserClient::externalMethod(uint32_t selector,
++    IOExternalMethodArguments *args, __unused IOExternalMethodDispatch *dispatch,
++    __unused OSObject *target, __unused void *reference)
++{
++	char extra[96];
++	snprintf(extra, sizeof(extra), " in %u/%u out %u/%u",
++	    args->scalarInputCount, args->structureInputSize,
++	    args->scalarOutputCount, (unsigned)args->structureOutputSize);
++	sweet_acc_log_once("sel", selector, extra);
++	/* Accept and zero everything until backboardd's real calls are known. */
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = 0;
++	}
++	if (args->structureOutput != NULL) {
++		bzero(args->structureOutput, args->structureOutputSize);
++	}
++	return kIOReturnSuccess;
++}
++
++IOExternalTrap *
++IOAcceleratorESUserClient::getTargetAndTrapForIndex(__unused IOService **targetP,
++    UInt32 index)
++{
++	sweet_acc_log_once("trap", index, "");
++	return NULL;
++}
++#endif /* SWEET */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index fd2d6148db1fedb667674fd2ef8179d0e1e32d7f..612abb7fc4d0a73106540d78cdaac2e7168c10dd 100755
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -63,6 +63,11 @@ const char * gIOKernelConfigTables =
+     "     'IOMatchCategory' = IOCoreSurfaceRoot;"
+     "   },"
+     "   {"
++    "     'IOClass'         = IOAcceleratorES;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOAcceleratorES;"
++    "   },"
++    "   {"
+     "     'IOClass'         = AppleCLCD;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'sweet,display';"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index acc9ae0264818a7ef3235c827530c459efd3b67d..85707eea1f5cff3e70c9841ae0a4e5f5f08d64e2 100755
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -15,6 +15,7 @@ iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitc
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
++iokit/Kernel/arm/SweetAccelerator.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
